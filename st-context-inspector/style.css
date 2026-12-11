@@ -1,0 +1,288 @@
+/*
+ * 上下文查看器 —— 样式
+ * 使用 SillyTavern 的主题 CSS 变量，跟随当前主题配色。
+ */
+
+#ci-root {
+    --ci-bg: var(--SmartThemeBlurTintColor, #1f2024);
+    --ci-fg: var(--SmartThemeBodyColor, #e6e6e6);
+    --ci-border: var(--SmartThemeBorderColor, #3b3d45);
+    --ci-accent: var(--SmartThemeQuoteColor, #7aa2f7);
+    --ci-muted: var(--SmartThemeEmColor, #9aa0aa);
+}
+
+/* ---------------- 悬浮按钮 ---------------- */
+
+#ci-fab {
+    position: fixed;
+    right: 18px;
+    bottom: 132px;
+    z-index: 3000;
+    width: 46px;
+    height: 46px;
+    padding: 0;
+    border: 1px solid var(--ci-border, #3b3d45);
+    border-radius: 50%;
+    background: var(--ci-bg, #1f2024);
+    color: var(--ci-fg, #e6e6e6);
+    box-shadow: 0 4px 14px rgb(0 0 0 / 45%);
+    cursor: pointer;
+    font-size: 18px;
+    line-height: 1;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+    opacity: 0.92;
+}
+
+#ci-fab:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 18px rgb(0 0 0 / 55%);
+    color: var(--ci-accent, #7aa2f7);
+    opacity: 1;
+}
+
+#ci-fab:active {
+    transform: translateY(0);
+}
+
+/* ---------------- 悬浮面板 ---------------- */
+
+#ci-panel {
+    position: fixed;
+    right: 18px;
+    bottom: 190px;
+    z-index: 3001;
+    display: flex;
+    flex-direction: column;
+    width: min(560px, 92vw);
+    height: min(70vh, 620px);
+    min-width: 320px;
+    min-height: 220px;
+    border: 1px solid var(--ci-border, #3b3d45);
+    border-radius: 10px;
+    background: var(--ci-bg, #1f2024);
+    color: var(--ci-fg, #e6e6e6);
+    box-shadow: 0 10px 32px rgb(0 0 0 / 55%);
+    overflow: hidden;
+    font-size: 13px;
+}
+
+#ci-panel.ci-hidden {
+    display: none !important;
+}
+
+#ci-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--ci-border, #3b3d45);
+    background: rgb(255 255 255 / 4%);
+    cursor: move;
+    user-select: none;
+}
+
+#ci-header .ci-tab {
+    flex: 0 0 auto;
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--ci-accent, #7aa2f7);
+}
+
+#ci-meta {
+    flex: 1 1 auto;
+    overflow: hidden;
+    color: var(--ci-muted, #9aa0aa);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#ci-close {
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    line-height: 1;
+}
+
+#ci-close:hover {
+    background: rgb(255 255 255 / 10%);
+}
+
+#ci-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--ci-border, #3b3d45);
+    background: rgb(0 0 0 / 12%);
+}
+
+#ci-toolbar button {
+    padding: 4px 10px;
+    border: 1px solid var(--ci-border, #3b3d45);
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+#ci-toolbar button:hover:not(:disabled) {
+    border-color: var(--ci-accent, #7aa2f7);
+    color: var(--ci-accent, #7aa2f7);
+}
+
+#ci-toolbar button:disabled {
+    cursor: default;
+    opacity: 0.55;
+}
+
+#ci-toolbar .ci-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+    color: var(--ci-muted, #9aa0aa);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+#ci-body {
+    flex: 1 1 auto;
+    padding: 8px 10px;
+    overflow: auto;
+    overflow-wrap: anywhere;
+}
+
+#ci-footer {
+    flex: 0 0 auto;
+    padding: 6px 10px;
+    border-top: 1px solid var(--ci-border, #3b3d45);
+    color: var(--ci-muted, #9aa0aa);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+}
+
+#ci-footer.ci-error {
+    color: #ff9a9a;
+}
+
+/* ---------------- 内容 ---------------- */
+
+.ci-msg {
+    margin-bottom: 8px;
+    border: 1px solid var(--ci-border, #3b3d45);
+    border-radius: 8px;
+    background: rgb(255 255 255 / 3%);
+    overflow: hidden;
+}
+
+.ci-msg-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--ci-border, #3b3d45);
+    background: rgb(0 0 0 / 18%);
+    font-size: 11px;
+}
+
+.ci-role {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 10%);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.ci-role-system {
+    background: rgb(122 162 247 / 22%);
+    color: #a9c1ff;
+}
+
+.ci-role-user {
+    background: rgb(120 200 140 / 22%);
+    color: #9fe0b0;
+}
+
+.ci-role-assistant {
+    background: rgb(230 180 100 / 22%);
+    color: #ffd79a;
+}
+
+.ci-role-tool {
+    background: rgb(200 130 220 / 22%);
+    color: #e3b6f0;
+}
+
+.ci-name {
+    color: var(--ci-muted, #9aa0aa);
+}
+
+.ci-len {
+    margin-left: auto;
+    color: var(--ci-muted, #9aa0aa);
+}
+
+.ci-msg-text {
+    max-height: 320px;
+    padding: 6px 8px;
+    overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+}
+
+.ci-prompt {
+    margin: 0;
+    padding: 8px;
+    border: 1px solid var(--ci-border, #3b3d45);
+    border-radius: 8px;
+    background: rgb(255 255 255 / 3%);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.ci-raw {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.ci-hint {
+    padding: 16px 8px;
+    color: var(--ci-muted, #9aa0aa);
+    text-align: center;
+    line-height: 1.6;
+}
+
+/* ---------------- 小屏适配 ---------------- */
+
+@media (width <= 600px) {
+    #ci-fab {
+        right: 10px;
+        bottom: 118px;
+    }
+
+    #ci-panel {
+        right: 8px;
+        bottom: 174px;
+        width: calc(100vw - 16px);
+        height: 62vh;
+    }
+}
