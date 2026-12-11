@@ -1,0 +1,40 @@
+# IDE
+.idea/
+.vscode/
+.draft/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 环境变量 / 密钥
+.env
+.env.*
+*.key
+*.pem
+
+# Jupyter
+.ipynb_checkpoints/
+
+# 副本目录
+04-bert - 副本/
+
+# 大模型权重 / 二进制文件（按需调整）
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.h5
+*.ckpt
+*.pkl
+
+# 大压缩包
+*.zip
+*.tar
+*.tar.gz
+*.7z
+
