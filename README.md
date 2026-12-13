@@ -125,4 +125,4 @@ st-context-inspector/
 
 ## License
 
-MIT，见 [LICENSE](./LICENSE)。
+以文件为准，见 [LICENSE](./LICENSE)。
