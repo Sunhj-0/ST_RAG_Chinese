@@ -315,10 +315,17 @@ function injectUi() {
         }
     });
 
-    makeDraggable(dom.header);
-    window.addEventListener('resize', layoutPanel);
-    window.visualViewport?.addEventListener('resize', layoutPanel);
-    window.visualViewport?.addEventListener('scroll', layoutPanel);
+    fabPlacement = makeDraggable(dom.fab, dom.fab, 'fab');
+    panelPlacement = makeDraggable(dom.panel, dom.header, 'panel');
+    const layout = () => {
+        fabPlacement.layout();
+        if (state.open) panelPlacement.layout();
+    };
+    layout();
+    window.addEventListener('resize', layout);
+    window.visualViewport?.addEventListener('resize', layout);
+    window.visualViewport?.addEventListener('scroll', layout);
+    window.addEventListener('pagehide', fabPlacement.save);
     render();
 }
 
@@ -326,7 +333,7 @@ function injectUi() {
 function openPanel() {
     state.open = true;
     dom.panel.classList.remove('ci-hidden');
-    layoutPanel();
+    panelPlacement.layout();
 
     const snapshot = getSnapshot();
     const isFresh = snapshot && Date.now() - snapshot.at < AUTO_REFRESH_MAX_AGE_MS;
@@ -339,12 +346,9 @@ function openPanel() {
 
 function closePanel() {
     if (!state.open) return;
-    drag = null;
-    try {
-        localStorage.setItem(positionKey, JSON.stringify(panelPosition));
-    } catch {
-        // Keep the in-memory position when storage is unavailable.
-    }
+    panelPlacement.stop();
+    panelPlacement.save();
+    fabPlacement.save();
     state.open = false;
     dom.panel.classList.add('ci-hidden');
 }
@@ -596,13 +600,12 @@ function notify(message, level = 'info') {
 // 拖动
 // ---------------------------------------------------------------------------
 
-const positionKey = EXTENSION_NAME + ':panel-position';
-let panelPosition = readPanelPosition();
-let drag = null;
+let fabPlacement;
+let panelPlacement;
 
-function readPanelPosition() {
+function readPosition(key) {
     try {
-        const pos = JSON.parse(localStorage.getItem(positionKey));
+        const pos = JSON.parse(localStorage.getItem(key));
         if (Number.isFinite(pos?.x) && Number.isFinite(pos?.y)) return pos;
     } catch {
         // Missing or invalid storage falls back to the center.
@@ -610,53 +613,76 @@ function readPanelPosition() {
     return null;
 }
 
-// Store offsets relative to the visible viewport, including during pinch zoom.
-function layoutPanel() {
-    if (!state.open) return;
-    const viewport = window.visualViewport;
-    const width = viewport?.width ?? document.documentElement.clientWidth;
-    const height = viewport?.height ?? document.documentElement.clientHeight;
-    const style = dom.panel.style;
-    style.maxWidth = `${Math.max(0, width - 16)}px`;
-    style.maxHeight = `${Math.max(0, height - 16)}px`;
-    movePanel(panelPosition);
-}
+function makeDraggable(element, handle, name) {
+    const key = `${EXTENSION_NAME}:${name}-position`;
+    const isButton = element === dom.fab;
+    let position = readPosition(key);
+    let drag = null;
+    let suppressClick = false;
 
-function movePanel(position) {
-    const viewport = window.visualViewport;
-    const rect = dom.panel.getBoundingClientRect();
-    const gapX = (viewport?.width ?? document.documentElement.clientWidth) - rect.width;
-    const gapY = (viewport?.height ?? document.documentElement.clientHeight) - rect.height;
-    const x = Math.max(8, Math.min(position?.x ?? gapX / 2, gapX - 8));
-    const y = Math.max(8, Math.min(position?.y ?? gapY / 2, gapY - 8));
-    panelPosition = { x, y };
-    dom.panel.style.left = `${x + (viewport?.offsetLeft ?? 0)}px`;
-    dom.panel.style.top = `${y + (viewport?.offsetTop ?? 0)}px`;
-}
+    function save() {
+        try {
+            localStorage.setItem(key, JSON.stringify(position));
+        } catch {
+            // Keep the in-memory position when storage is unavailable.
+        }
+    }
 
-function makeDraggable(handle) {
+    // Coordinates are relative to the visible viewport, including during pinch zoom.
+    function layout(next = position) {
+        const viewport = window.visualViewport;
+        const width = viewport?.width ?? document.documentElement.clientWidth;
+        const height = viewport?.height ?? document.documentElement.clientHeight;
+        const style = element.style;
+        style.maxWidth = `${Math.max(0, width - 16)}px`;
+        style.maxHeight = `${Math.max(0, height - 16)}px`;
+        const rect = element.getBoundingClientRect();
+        const gapX = width - rect.width;
+        const gapY = height - rect.height;
+        const x = Math.max(8, Math.min(next?.x ?? gapX / 2, gapX - 8));
+        const y = Math.max(8, Math.min(next?.y ?? gapY / 2, gapY - 8));
+        position = { x, y };
+        style.left = `${x + (viewport?.offsetLeft ?? 0)}px`;
+        style.top = `${y + (viewport?.offsetTop ?? 0)}px`;
+    }
+
     handle.addEventListener('pointerdown', (event) => {
-        if (drag || event.button !== 0 || event.target.closest('button')) return;
+        if (drag || event.button !== 0 || (!isButton && event.target.closest('button'))) return;
+        suppressClick = false;
         handle.setPointerCapture(event.pointerId);
-        drag = {
-            id: event.pointerId,
-            dx: event.clientX - panelPosition.x,
-            dy: event.clientY - panelPosition.y,
-        };
-        event.preventDefault();
+        drag = { id: event.pointerId, x: event.clientX, y: event.clientY, origin: position };
+        if (!isButton) event.preventDefault();
     });
 
     handle.addEventListener('pointermove', (event) => {
         if (drag?.id !== event.pointerId) return;
-        movePanel({ x: event.clientX - drag.dx, y: event.clientY - drag.dy });
+        const dx = event.clientX - drag.x;
+        const dy = event.clientY - drag.y;
+        if (isButton && !suppressClick && Math.hypot(dx, dy) < 5) return;
+        suppressClick = true;
+        layout({ x: drag.origin.x + dx, y: drag.origin.y + dy });
     });
 
-    const stop = (event) => {
-        if (drag?.id === event.pointerId) drag = null;
-    };
+    if (isButton) {
+        // Swallow the click generated after dragging, preserving keyboard activation.
+        handle.addEventListener('click', (event) => {
+            if (suppressClick && event.detail > 0) {
+                event.stopImmediatePropagation();
+                event.preventDefault();
+            }
+            suppressClick = false;
+        }, true);
+    }
+
+    function stop(event) {
+        if (!drag || (event && drag.id !== event.pointerId)) return;
+        drag = null;
+        if (isButton && suppressClick) save();
+    }
     handle.addEventListener('pointerup', stop);
     handle.addEventListener('pointercancel', stop);
     handle.addEventListener('lostpointercapture', stop);
+    return { layout, save, stop };
 }
 
 // ---------------------------------------------------------------------------

@@ -15,8 +15,9 @@
 
 #ci-fab {
     position: fixed;
-    right: 18px;
-    bottom: 132px;
+    box-sizing: border-box;
+    touch-action: none;
+    user-select: none;
     z-index: 3000;
     width: 46px;
     height: 46px;
@@ -29,19 +30,18 @@
     cursor: pointer;
     font-size: 18px;
     line-height: 1;
-    transition: transform 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+    transition: box-shadow 0.15s ease, color 0.15s ease;
     opacity: 0.92;
 }
 
 #ci-fab:hover {
-    transform: translateY(-2px);
     box-shadow: 0 6px 18px rgb(0 0 0 / 55%);
     color: var(--ci-accent, #7aa2f7);
     opacity: 1;
 }
 
 #ci-fab:active {
-    transform: translateY(0);
+    cursor: grabbing;
 }
 
 /* ---------------- 悬浮面板 ---------------- */
@@ -275,11 +275,6 @@
 /* ---------------- 小屏适配 ---------------- */
 
 @media (width <= 600px) {
-    #ci-fab {
-        right: 10px;
-        bottom: 118px;
-    }
-
     #ci-panel {
         width: calc(100vw - 16px);
         height: 62vh;
