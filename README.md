@@ -1,5 +1,6 @@
 # 上下文查看器（Context Inspector）
 
+本插件仍在开发测试中。
 一个纯前端的 [SillyTavern](https://sillytavern.app/) UI 扩展。
 
 在 SillyTavern 界面右下角增加一个**悬浮按钮**，点击后弹出**悬浮面板**，直接查看

@@ -1,10 +1,10 @@
 {
-    "display_name": "上下文查看器",
+    "display_name": "ST_RAG_Chinese",
     "loading_order": 100,
-    "js": "index.js",
-    "css": "style.css",
+    "js": "frontend/index.js",
+    "css": "frontend/style.css",
     "author": "ST_RAG_Chinese",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "homePage": "https://github.com/your-name/st-context-inspector",
     "auto_update": true
 }
