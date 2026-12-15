@@ -315,7 +315,10 @@ function injectUi() {
         }
     });
 
-    makeDraggable(dom.panel, dom.header);
+    makeDraggable(dom.header);
+    window.addEventListener('resize', layoutPanel);
+    window.visualViewport?.addEventListener('resize', layoutPanel);
+    window.visualViewport?.addEventListener('scroll', layoutPanel);
     render();
 }
 
@@ -323,6 +326,7 @@ function injectUi() {
 function openPanel() {
     state.open = true;
     dom.panel.classList.remove('ci-hidden');
+    layoutPanel();
 
     const snapshot = getSnapshot();
     const isFresh = snapshot && Date.now() - snapshot.at < AUTO_REFRESH_MAX_AGE_MS;
@@ -334,6 +338,13 @@ function openPanel() {
 }
 
 function closePanel() {
+    if (!state.open) return;
+    drag = null;
+    try {
+        localStorage.setItem(positionKey, JSON.stringify(panelPosition));
+    } catch {
+        // Keep the in-memory position when storage is unavailable.
+    }
     state.open = false;
     dom.panel.classList.add('ci-hidden');
 }
@@ -585,57 +596,67 @@ function notify(message, level = 'info') {
 // 拖动
 // ---------------------------------------------------------------------------
 
-/**
- * 让面板可以通过标题栏拖动。
- * @param {HTMLElement} panel
- * @param {HTMLElement} handle
- */
-function makeDraggable(panel, handle) {
-    if (!panel || !handle) return;
+const positionKey = EXTENSION_NAME + ':panel-position';
+let panelPosition = readPanelPosition();
+let drag = null;
 
-    let dragging = false;
-    let startX = 0;
-    let startY = 0;
-    let startLeft = 0;
-    let startTop = 0;
+function readPanelPosition() {
+    try {
+        const pos = JSON.parse(localStorage.getItem(positionKey));
+        if (Number.isFinite(pos?.x) && Number.isFinite(pos?.y)) return pos;
+    } catch {
+        // Missing or invalid storage falls back to the center.
+    }
+    return null;
+}
 
+// Store offsets relative to the visible viewport, including during pinch zoom.
+function layoutPanel() {
+    if (!state.open) return;
+    const viewport = window.visualViewport;
+    const width = viewport?.width ?? document.documentElement.clientWidth;
+    const height = viewport?.height ?? document.documentElement.clientHeight;
+    const style = dom.panel.style;
+    style.maxWidth = `${Math.max(0, width - 16)}px`;
+    style.maxHeight = `${Math.max(0, height - 16)}px`;
+    movePanel(panelPosition);
+}
+
+function movePanel(position) {
+    const viewport = window.visualViewport;
+    const rect = dom.panel.getBoundingClientRect();
+    const gapX = (viewport?.width ?? document.documentElement.clientWidth) - rect.width;
+    const gapY = (viewport?.height ?? document.documentElement.clientHeight) - rect.height;
+    const x = Math.max(8, Math.min(position?.x ?? gapX / 2, gapX - 8));
+    const y = Math.max(8, Math.min(position?.y ?? gapY / 2, gapY - 8));
+    panelPosition = { x, y };
+    dom.panel.style.left = `${x + (viewport?.offsetLeft ?? 0)}px`;
+    dom.panel.style.top = `${y + (viewport?.offsetTop ?? 0)}px`;
+}
+
+function makeDraggable(handle) {
     handle.addEventListener('pointerdown', (event) => {
-        if (event.button !== 0 || event.target.closest('button')) {
-            return;
-        }
-
-        const rect = panel.getBoundingClientRect();
-        panel.style.left = `${rect.left}px`;
-        panel.style.top = `${rect.top}px`;
-        panel.style.right = 'auto';
-        panel.style.bottom = 'auto';
-
-        dragging = true;
-        startX = event.clientX;
-        startY = event.clientY;
-        startLeft = rect.left;
-        startTop = rect.top;
+        if (drag || event.button !== 0 || event.target.closest('button')) return;
         handle.setPointerCapture(event.pointerId);
+        drag = {
+            id: event.pointerId,
+            dx: event.clientX - panelPosition.x,
+            dy: event.clientY - panelPosition.y,
+        };
         event.preventDefault();
     });
 
     handle.addEventListener('pointermove', (event) => {
-        if (!dragging) return;
-
-        const maxLeft = window.innerWidth - 140;
-        const maxTop = window.innerHeight - 60;
-        const left = Math.min(Math.max(0, startLeft + event.clientX - startX), maxLeft);
-        const top = Math.min(Math.max(0, startTop + event.clientY - startY), maxTop);
-
-        panel.style.left = `${left}px`;
-        panel.style.top = `${top}px`;
+        if (drag?.id !== event.pointerId) return;
+        movePanel({ x: event.clientX - drag.dx, y: event.clientY - drag.dy });
     });
 
-    const stop = () => {
-        dragging = false;
+    const stop = (event) => {
+        if (drag?.id === event.pointerId) drag = null;
     };
     handle.addEventListener('pointerup', stop);
     handle.addEventListener('pointercancel', stop);
+    handle.addEventListener('lostpointercapture', stop);
 }
 
 // ---------------------------------------------------------------------------
