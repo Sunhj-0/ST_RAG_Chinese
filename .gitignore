@@ -38,3 +38,4 @@ venv/
 *.tar.gz
 *.7z
 
+*.log
