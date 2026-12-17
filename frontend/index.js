@@ -18,6 +18,9 @@
  * 依赖：SillyTavern 的全局对象 `SillyTavern.getContext()`，不依赖任何 npm 包。
  */
 
+import { collectSources, splitSources, editSource } from './sources.js';
+
+let activeEntries = [];
 const EXTENSION_NAME = 'context-inspector';
 const REFRESH_TIMEOUT_MS = 20000;
 const AUTO_REFRESH_MAX_AGE_MS = 15000;
@@ -173,6 +176,15 @@ function capture(eventName, args) {
     }
 
     parsed.event = eventName;
+    try {
+        const current = SillyTavern.getContext();
+        const sources = collectSources(current, activeEntries, document.querySelector('#send_textarea')?.value);
+        parsed.chatId = current.chatId;
+        parsed.sections = (parsed.messages ?? [{ content: parsed.prompt }])
+            .map(message => splitSources(message.content, sources));
+    } catch (error) {
+        console.warn('[上下文查看器] 来源识别失败', error);
+    }
     if (parsed.dryRun) {
         state.dry = parsed;
     } else {
@@ -432,16 +444,13 @@ function renderBody() {
 
     if (snapshot.messages?.length) {
         for (const message of snapshot.messages) {
-            dom.body.append(renderMessage(message));
+            dom.body.append(renderMessage(message, snapshot));
         }
         return;
     }
 
     if (typeof snapshot.prompt === 'string') {
-        const pre = document.createElement('pre');
-        pre.className = 'ci-prompt';
-        pre.textContent = snapshot.prompt;
-        dom.body.append(pre);
+        dom.body.append(renderMessage({ role: '完整提示词', content: snapshot.prompt, index: 0 }, snapshot));
         return;
     }
 
@@ -449,7 +458,7 @@ function renderBody() {
 }
 
 /** 渲染单条消息。 */
-function renderMessage(message) {
+function renderMessage(message, snapshot) {
     const wrap = document.createElement('article');
     wrap.className = 'ci-msg';
 
@@ -474,11 +483,37 @@ function renderMessage(message) {
     length.textContent = `${message.content.length} 字`;
     head.append(length);
 
-    const text = document.createElement('div');
-    text.className = 'ci-msg-text';
-    text.textContent = message.content;
-
-    wrap.append(head, text);
+    wrap.append(head);
+    const parts = snapshot.sections?.[message.index] ?? [{ text: message.content, label: '来源未识别' }];
+    for (const part of parts) {
+        const bar = document.createElement('div');
+        bar.className = 'ci-source';
+        const label = document.createElement('span');
+        label.textContent = part.label;
+        bar.append(label);
+        if (part.target) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = '编辑来源';
+            button.setAttribute('aria-label', '编辑来源 ' + part.label);
+            button.addEventListener('click', async () => {
+                button.disabled = true;
+                try {
+                    await editSource(part, snapshot.chatId);
+                    closePanel();
+                } catch (error) {
+                    notify(error.message, 'warning');
+                } finally {
+                    button.disabled = false;
+                }
+            });
+            bar.append(button);
+        }
+        const text = document.createElement('div');
+        text.className = 'ci-msg-text';
+        text.textContent = part.text;
+        wrap.append(bar, text);
+    }
     return wrap;
 }
 
@@ -698,6 +733,19 @@ function bindEvents() {
         return;
     }
 
+    if (types.GENERATION_STARTED) {
+        events.on(types.GENERATION_STARTED, () => { activeEntries = []; });
+    }
+    if (types.WORLDINFO_SCAN_DONE) {
+        events.on(types.WORLDINFO_SCAN_DONE, data => {
+            activeEntries = Array.from(data?.activated?.entries?.values?.() ?? []);
+        });
+    }
+    if (types.WORLD_INFO_ACTIVATED) {
+        events.on(types.WORLD_INFO_ACTIVATED, entries => {
+            if (Array.isArray(entries)) activeEntries = entries;
+        });
+    }
     if (types.CHAT_COMPLETION_PROMPT_READY) {
         events.on(types.CHAT_COMPLETION_PROMPT_READY, (...args) => capture('CHAT_COMPLETION_PROMPT_READY', args));
     }
@@ -710,6 +758,7 @@ function bindEvents() {
 
     if (types.CHAT_CHANGED) {
         events.on(types.CHAT_CHANGED, () => {
+            activeEntries = [];
             state.dry = null;
             state.real = null;
             state.error = '';

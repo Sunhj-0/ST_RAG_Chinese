@@ -234,6 +234,7 @@
 }
 
 .ci-msg-text {
+    overflow-wrap: anywhere;
     max-height: 320px;
     padding: 6px 8px;
     overflow: auto;
@@ -243,17 +244,38 @@
     white-space: pre-wrap;
 }
 
-.ci-prompt {
-    margin: 0;
-    padding: 8px;
-    border: 1px solid var(--ci-border, #3b3d45);
-    border-radius: 8px;
-    background: rgb(255 255 255 / 3%);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.ci-source {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    background: rgb(122 162 247 / 9%);
+    border-left: 3px solid var(--ci-accent);
     font-size: 12px;
-    line-height: 1.5;
-    white-space: pre-wrap;
+    font-weight: 600;
     overflow-wrap: anywhere;
+}
+
+.ci-source:not(:has(button)) {
+    border-color: var(--ci-muted);
+    background: rgb(255 255 255 / 4%);
+}
+
+.ci-source button {
+    flex: none;
+    cursor: pointer;
+    color: var(--ci-fg);
+    background: transparent;
+    border: 1px solid var(--ci-border);
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-size: inherit;
+}
+
+.ci-source button:is(:hover, :focus-visible) {
+    border-color: var(--ci-accent);
+    color: var(--ci-accent);
 }
 
 .ci-raw {
