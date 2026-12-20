@@ -40,7 +40,7 @@ services:
     environment:
       # zilliz/attu:latest 实际是 Attu v3，默认开启本地登录，
       # 首次访问会要求创建管理员账户（直接访问 / 只返回 401）。
-      # 教学环境用 none 关闭登录，打开 http://localhost:3000 直接进界面。
+      # ATTU_AUTH_MODE 为 none 时不要求登录。
       ATTU_AUTH_MODE: "none"
     ports:
       - "3000:3000"
@@ -63,8 +63,8 @@ services:
     restart: always
     environment:
       MYSQL_ROOT_PASSWORD: 123456
-      MYSQL_DATABASE: edu_rag
-      MYSQL_USER: edu_rag
+      MYSQL_DATABASE: st_rag
+      MYSQL_USER: st_rag
       MYSQL_PASSWORD: 123456
       TZ: Asia/Shanghai
     ports:

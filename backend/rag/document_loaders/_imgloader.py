@@ -34,9 +34,3 @@ class OCRIMGLoader(BaseLoader):
             ocr_result = [line[1] for line in result]
             resp += "\n".join(ocr_result)
         return resp
-
-
-if __name__ == '__main__':
-    img_loader = OCRIMGLoader(img_path='samples/ocr_04.png')
-    doc = img_loader.load()
-    print(doc)
