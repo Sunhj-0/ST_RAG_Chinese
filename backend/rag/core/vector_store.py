@@ -2,11 +2,17 @@ import hashlib
 import json
 from functools import lru_cache
 
+import numpy as np
 from langchain_core.documents import Document
 from pymilvus import AnnSearchRequest, DataType, Function, FunctionType, MilvusClient, WeightedRanker
 
 from base import Config, logger
 from rag.core.embedding_provider import get_embeddings, sparse_rows
+
+
+def document_id(doc):
+    key = f"{doc.metadata.get('source', 'unknown')}\0{doc.page_content}"
+    return doc.metadata.get("duplicate_id") or hashlib.sha256(key.encode()).hexdigest()
 
 
 def get_vector_store():
@@ -92,11 +98,10 @@ class VectorStore:
             for doc, vector in zip(batch, vectors['dense'], strict=True):
                 meta = doc.metadata
                 source = meta.get("source", "unknown")
-                key = f"{source}\0{doc.page_content}"
                 rows.append({
-                    "id": hashlib.sha256(key.encode()).hexdigest(),
+                    "id": document_id(doc),
                     "text": doc.page_content,
-                    "dense_vector": vector,
+                    "dense_vector": np.asarray(vector, dtype=np.float32),
                     "parent_id": meta["parent_id"],
                     "parent_content": meta["parent_content"],
                     "source": source,
@@ -114,7 +119,7 @@ class VectorStore:
         expr = f"source == {json.dumps(source_filter, ensure_ascii=False)}" if source_filter else ""
         fields = ["parent_id", "parent_content", "source", "timestamp"]
         dense = AnnSearchRequest(
-            data=vectors["dense"], anns_field="dense_vector", expr=expr, limit=Config.DENSE_K or k,
+            data=np.asarray(vectors["dense"], dtype=np.float32), anns_field="dense_vector", expr=expr, limit=Config.DENSE_K or k,
             param={"metric_type": "IP", "params": {"nprobe": Config.NPROBE}},
         )
         sparse = AnnSearchRequest(

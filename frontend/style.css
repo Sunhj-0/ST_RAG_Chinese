@@ -302,3 +302,55 @@
         height: 62vh;
     }
 }
+
+/* 菜单和上下文查看器共用可拖动面板。 */
+#ci-panel.ci-menu-open > :is(#ci-toolbar, #ci-body, #ci-footer),
+#ci-panel.ci-menu-open :is(#ci-back, #ci-meta),
+#ci-panel:not(.ci-menu-open) #ci-menu {
+    display: none;
+}
+#ci-header #ci-close { margin-left: auto; }
+#ci-menu {
+    padding: 14px 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    line-height: 1.5;
+}
+#ci-menu :is(button, input:not([type=checkbox]), select), #ci-back {
+    background: rgb(127 127 127 / 10%);
+    color: inherit;
+    font: inherit;
+    border: 1px solid var(--ci-border);
+    padding: 7px 10px;
+    border-radius: 6px;
+    min-width: 0;
+    box-sizing: border-box;
+}
+#ci-menu :is(button, summary), #ci-back { cursor: pointer; }
+#ci-menu button:hover, #ci-back:hover { border-color: var(--ci-accent); }
+#ci-menu button:disabled { cursor: default; opacity: .5; }
+#ci-menu :is(input:not([type=checkbox]), select) { display: block; width: 100%; margin-top: 4px; }
+#ci-menu option { background: var(--ci-bg); color: var(--ci-fg); }
+#ci-menu #ci-inspect {
+    display: flex;
+    justify-content: space-between;
+    width: 100%;
+    color: var(--ci-accent);
+    font-weight: 600;
+    font-size: 15px;
+}
+#ci-menu .ci-switch, #ci-menu .ci-test { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+#ci-menu .ci-test button { flex: none; }
+#ci-menu .ci-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+#ci-menu fieldset { border: 0; border-top: 1px solid var(--ci-border); margin: 14px 0 0; padding: 0; min-width: 0; }
+#ci-menu :is(legend, summary) { font-weight: 600; padding: 8px 0; }
+#ci-menu small { color: var(--ci-muted); }
+#ci-menu fieldset > small { display: block; margin-bottom: 8px; }
+#ci-menu details { margin-top: 12px; border-block: 1px solid var(--ci-border); }
+#ci-menu details[open] { padding-bottom: 12px; }
+#ci-menu #ci-save { margin-top: 10px; }
+#ci-menu output { white-space: pre-wrap; overflow-wrap: anywhere; }
+#ci-menu #ci-progress { margin-left: 8px; }
+#ci-menu #ci-status, #ci-menu #ci-result:not(:empty) { display: block; margin-top: 10px; }
+#ci-menu #ci-status { color: var(--ci-accent); }
+#ci-menu #ci-result { max-height: 12em; overflow-y: auto; }

@@ -1,7 +1,7 @@
 /**
  * 上下文查看器 (Context Inspector)
  * ---------------------------------------------------------------------------
- * 纯前端的 SillyTavern UI 扩展。
+ * SillyTavern UI 扩展，可连接本地 RAG 服务。
  *
  * 功能：
  *   在界面右下角添加一个悬浮按钮，点击后打开悬浮面板，
@@ -19,6 +19,7 @@
  */
 
 import { collectSources, splitSources, editSource } from './sources.js';
+import { mountMenu, injectRecall } from './rag.js';
 
 let activeEntries = [];
 const EXTENSION_NAME = 'context-inspector';
@@ -273,15 +274,17 @@ function injectUi() {
     const root = document.createElement('div');
     root.id = 'ci-root';
     root.innerHTML = `
-        <button id="ci-fab" type="button" title="查看上下文" aria-label="查看上下文">
+        <button id="ci-fab" type="button" title="打开 RAG 菜单" aria-label="打开 RAG 菜单">
             <i class="fa-solid fa-layer-group"></i>
         </button>
-        <section id="ci-panel" class="ci-hidden" aria-label="上下文查看器">
+        <section id="ci-panel" class="ci-hidden" aria-label="RAG 与上下文">
             <header id="ci-header">
-                <span class="ci-tab"><i class="fa-solid fa-layer-group"></i> 上下文</span>
+                <button id="ci-back" type="button">‹ 菜单</button>
+                <span class="ci-tab">上下文</span>
                 <span id="ci-meta"></span>
                 <button id="ci-close" type="button" title="关闭"><i class="fa-solid fa-xmark"></i></button>
             </header>
+            <form id="ci-menu"></form>
             <div id="ci-toolbar">
                 <button id="ci-refresh" type="button" title="重新组装一次上下文（不发送）">
                     <i class="fa-solid fa-rotate"></i> <span>重新抓取</span>
@@ -312,7 +315,23 @@ function injectUi() {
     dom.rawToggle = root.querySelector('#ci-raw');
     dom.closeBtn = root.querySelector('#ci-close');
 
-    dom.fab.addEventListener('click', () => (state.open ? closePanel() : openPanel()));
+    let firstOpen = true;
+    const connect = mountMenu(root.querySelector('#ci-menu'), openPanel, () => {
+        state.dry = state.real = null;
+    });
+    function showMenu() {
+        state.open = true;
+        dom.panel.classList.remove('ci-hidden');
+        dom.panel.classList.add('ci-menu-open');
+        dom.header.querySelector('.ci-tab').textContent = 'ST RAG';
+        panelPlacement.layout();
+        if (firstOpen) {
+            firstOpen = false;
+            void connect();
+        }
+    }
+    root.querySelector('#ci-back').onclick = showMenu;
+    dom.fab.addEventListener('click', () => (state.open ? closePanel() : showMenu()));
     dom.closeBtn.addEventListener('click', closePanel);
     dom.refreshBtn.addEventListener('click', () => void refresh());
     dom.copyBtn.addEventListener('click', () => void copyAll());
@@ -344,6 +363,8 @@ function injectUi() {
 /** 打开面板，必要时自动抓取一次。 */
 function openPanel() {
     state.open = true;
+    dom.panel.classList.remove('ci-menu-open');
+    dom.header.querySelector('.ci-tab').textContent = '上下文';
     dom.panel.classList.remove('ci-hidden');
     panelPlacement.layout();
 
@@ -746,11 +767,12 @@ function bindEvents() {
             if (Array.isArray(entries)) activeEntries = entries;
         });
     }
-    if (types.CHAT_COMPLETION_PROMPT_READY) {
-        events.on(types.CHAT_COMPLETION_PROMPT_READY, (...args) => capture('CHAT_COMPLETION_PROMPT_READY', args));
-    }
-    if (types.GENERATE_AFTER_COMBINE_PROMPTS) {
-        events.on(types.GENERATE_AFTER_COMBINE_PROMPTS, (...args) => capture('GENERATE_AFTER_COMBINE_PROMPTS', args));
+    for (const name of ['CHAT_COMPLETION_PROMPT_READY', 'GENERATE_AFTER_COMBINE_PROMPTS']) {
+        if (!types[name]) continue;
+        events.on(types[name], async (...args) => {
+            await injectRecall(args[0], SillyTavern.getContext(), document.querySelector('#send_textarea')?.value, notify);
+            capture(name, args);
+        });
     }
     if (types.GENERATE_AFTER_DATA) {
         events.on(types.GENERATE_AFTER_DATA, (...args) => capture('GENERATE_AFTER_DATA', args));
@@ -762,7 +784,7 @@ function bindEvents() {
             state.dry = null;
             state.real = null;
             state.error = '';
-            if (state.open) {
+            if (state.open && !dom.panel.classList.contains('ci-menu-open')) {
                 render();
                 void refresh();
             }
