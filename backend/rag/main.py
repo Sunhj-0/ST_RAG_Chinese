@@ -10,9 +10,9 @@ current_dir = os.path.dirname(current_file) # 当前文件所在目录
 project_root = os.path.dirname(current_dir) # 工程根目录
 sys.path.append(project_root)
 
-from rag_qa.core.process_documents import process_documents # 文档加载分割
-from rag_qa.core.vector_store import VectorStore
-from rag_qa.core.rag_system import RAGSystem
+from rag.core.process_documents import process_documents # 文档加载分割
+from rag.core.vector_store import VectorStore
+from rag.core.rag_system import RAGSystem
 from base import Config, logger
 
 

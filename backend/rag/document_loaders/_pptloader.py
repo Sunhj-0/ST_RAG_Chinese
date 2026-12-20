@@ -7,7 +7,7 @@ import numpy as np
 from io import BytesIO
 from tqdm import tqdm
 
-from _edu_ocr import get_ocr
+from rag.document_loaders._ocr import get_ocr
 
 
 class OCRPPTLoader(BaseLoader):

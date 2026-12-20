@@ -1,6 +1,6 @@
 
 from langchain_core.prompts import PromptTemplate
-from rag_qa.core.llm_provider import get_llm
+from rag.core.llm_provider import get_llm
 from base import logger, Config
 
 

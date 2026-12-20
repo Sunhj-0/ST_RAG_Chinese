@@ -14,7 +14,7 @@ from sentence_transformers import CrossEncoder
 
 from base import Config, logger, get_abs_path
 # 导入 process_documents文档加载、分割处理函数
-from rag_qa.core.process_documents import process_documents
+from rag.core.process_documents import process_documents
 
 
 class VectorStore:

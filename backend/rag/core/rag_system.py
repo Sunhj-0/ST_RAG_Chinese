@@ -1,10 +1,9 @@
 
 import time, traceback
-from rag_qa.core.prompts import RAGPrompts  # 提示模板
-from rag_qa.core.query_classifier import QueryClassifier  # 查询分类器(意图识别)
-from rag_qa.core.strategy_selector import StrategySelector  # 策略选择器(4种策略)
-from rag_qa.core.vector_store import VectorStore  # 向量库混合检索
-from rag_qa.core.llm_provider import get_llm  # 大模型工厂
+from rag.core.prompts import RAGPrompts  # 提示模板
+from rag.core.strategy_selector import StrategySelector  # 策略选择器(4种策略)
+from rag.core.vector_store import VectorStore  # 向量库混合检索
+from rag.core.llm_provider import get_llm  # 大模型工厂
 from base import logger, Config  # 日志和配置
 
 
@@ -18,9 +17,7 @@ class RAGSystem:
         self.vector_store = VectorStore()
         # 基础提示词模板
         self.rag_prompt = RAGPrompts.rag_prompt()
-        # 查询分类器: 用于判断用户查询是 "通用知识" 还是 "专业咨询"
-        self.query_classifier = QueryClassifier(
-            new_model_path=Config.BERT_QUERY_PATH)
+
         # 检索策略选择器: 用于根据用户查询选择最合适的检索策略
         # 直接检索, 子查询检索, HyDE检索, 回溯检索
         self.strategy_selector = StrategySelector()
@@ -242,29 +239,6 @@ class RAGSystem:
         logger.info(f'开始处理查询: {query}, 学科过滤: {source_filter}')
         # 记录查询开始时间，用于计算整个查询耗时
         start_time = time.time()
-        # 1. todo 判断查询类型 (通用知识, 专业咨询) 🔙 查询分类器
-        query_category = self.query_classifier.predict_category(query)
-        logger.info(f'查询分类结果: {query_category}')
-        # 2. todo "通用知识"类查询: 直接调用LLM生成答案 (不检索文档)
-        if query_category == '通用知识':
-            logger.info("查询为<<通用知识>>, 直接调用LLM生成答案")
-            # 2.1 提示词模板: 通用知识无需上下文, 仅传入问题和客服电话
-            prompt_input = self.rag_prompt.format(
-                context="",  # 通用知识无需上下文, 仅传入问题
-                question=query,  # (用户要查询的)问题
-                phone=Config.CUSTOMER_SERVICE_PHONE  # 配置中的客服电话, 用于错误提示
-            )
-            try: # 2.2 大模型生成答案 并返回结果
-                answer = self.llm.invoke(prompt_input).content.strip()
-            except Exception as e: # 异常时返回包含客服电话的错误提示.
-                logger.error(f"直接调用LLM失败: {e}")
-                logger.error(traceback.format_exc())
-                answer = f'抱歉, 处理您的通用知识问题时出错, 请联系人工客服: {Config.CUSTOMER_SERVICE_PHONE}'
-            # 记录通用知识查询的处理结果(耗时, 查询内容等...)
-            processing_time = time.time() - start_time
-            logger.info(f'处理通用知识查询结束, 耗时: {processing_time:.2f}秒, 查询内容: {query}')
-            # 返回查询结果.
-            return answer
 
         # 3. todo "专业咨询"类查询，执行完整RAG流程：策略选择→文档检索→结合上下文生成答案
         logger.info("查询为<<专业咨询>>, 执行完整RAG流程")
@@ -352,75 +326,49 @@ class RAGSystem:
         '''TODO 使用带历史会话的提示词模板'''
         prompt = RAGPrompts.rag_prompt_withhistory()
 
-        # 1. todo 判断查询类型 (通用知识, 专业咨询) 🔙 查询分类器
-        query_category = self.query_classifier.predict_category(query)
-        logger.info(f'查询分类结果: {query_category}')
-        # 2. todo "通用知识"类查询: 直接调用LLM生成答案 (不检索文档)
-        if query_category == '通用知识':
-            logger.info("查询为<<通用知识>>, 直接调用LLM生成答案")
-            # 2.1 TODO 带历史会话的提示词模板: 通用知识无需上下文, 仅需问题和客服电话、历史会话
-            prompt_input = prompt.format(
-                history=history_context, # todo 对话历史
-                context="",  # 通用知识无需上下文, 仅传入问题
-                question=query,  # (用户要查询的)问题
-                phone=Config.CUSTOMER_SERVICE_PHONE  # 配置中的客服电话, 用于错误提示
-            )
-            try: # 2.2 大模型生成答案 并 TODO 流式返回
-                for chunk in self.llm.stream(prompt_input):
-                    yield chunk.content
-                processing_time = time.time() - start_time
-                logger.info(f'处理通用知识查询结束, 耗时: {processing_time:.2f}秒, 查询内容: {query}')
-            except Exception as e: # 异常时返回包含客服电话的错误提示.
-                processing_time = time.time() - start_time
-                logger.error(f"直接调用LLM失败: {e}，耗时: {processing_time:.2f}秒")
-                logger.error(traceback.format_exc())
-                # TODO 整个函数都yield !
-                yield f'抱歉, 处理您的通用知识问题时出错, 请联系人工客服: {Config.CUSTOMER_SERVICE_PHONE}'
-
         # 3. todo "专业咨询"类查询，执行完整RAG流程：策略选择→文档检索→结合上下文生成答案
-        else:
-            logger.info("查询为<<专业咨询>>, 执行完整RAG流程")
-            # 3.1 检索策略 🔙 调用策略选择器确定最合适的检索策略
-            strategy = self.strategy_selector.select_strategy(query)
-            # 3.2 检索相关文档作为上下文 🔙 调用 _retrieve_entry 函数
-            # TODO 对上下文检索所需的关键词进行增强
-            if history: # 将历史对话的所有问题 和 当前问题 用\n\n拼接在一起
-                history_questions = "\n\n".join([h['question'] for h in history])
-                retrieve_query = f"{history_questions}\n\n{query}"
-            else: # 如果没有历史对话, 则直接使用当前问题
-                retrieve_query = query
-            # 检索相关文档作为上下文
-            context_docs = self._retrieve_entry(
-                retrieve_query, # 用户查询文本
-                source_filter=source_filter, # 学科过滤
-                strategy=strategy # 检索策略
-            )
-            # 3.3 构建上下文文本 🔙 将文档列表的page_content属性拼接位字符串.
-            if context_docs: # 每个文档占一段, 用两个换行分割
-                context = '\n\n'.join([doc.page_content for doc in context_docs])
-                logger.info(f'最终上下文文档: {len(context_docs)} 个, 总长度: {len(context)} 字')
-            else: # 若未检索到文档, 上下文为空字符串.
-                context = ''
-                logger.info(f'未检索到文档, 上下文为空字符串')
-            # 3.4 提示词
-            prompt_input = prompt.format(
-                history=history_context, # 对话历史
-                context=context,        # 上下文
-                question=query,         #  问题
-                phone=Config.CUSTOMER_SERVICE_PHONE  # 客服电话
-            )
-            # 3.5 大模型生成答案，基于上下文、历史对话
-            try:
-                for chunk in self.llm.stream(prompt_input):
-                    yield chunk.content
-                processing_time = time.time() - start_time
-                logger.info(f'查询处理完成, 耗时: {processing_time:.2f}秒, 查询内容为: {query}')
-            except Exception as e:
-                processing_time = time.time() - start_time
-                logger.error(f"调用LLM失败: {e}，耗时: {processing_time:.2f}秒")
-                logger.error(traceback.format_exc())
-                # TODO 整个函数都yield !
-                yield f'抱歉, 处理您的专业咨询时出错, 请联系人工客服: {Config.CUSTOMER_SERVICE_PHONE}'
+        logger.info("查询为<<专业咨询>>, 执行完整RAG流程")
+        # 3.1 检索策略 🔙 调用策略选择器确定最合适的检索策略
+        strategy = self.strategy_selector.select_strategy(query)
+        # 3.2 检索相关文档作为上下文 🔙 调用 _retrieve_entry 函数
+        # TODO 对上下文检索所需的关键词进行增强
+        if history: # 将历史对话的所有问题 和 当前问题 用\n\n拼接在一起
+            history_questions = "\n\n".join([h['question'] for h in history])
+            retrieve_query = f"{history_questions}\n\n{query}"
+        else: # 如果没有历史对话, 则直接使用当前问题
+            retrieve_query = query
+        # 检索相关文档作为上下文
+        context_docs = self._retrieve_entry(
+            retrieve_query, # 用户查询文本
+            source_filter=source_filter, # 学科过滤
+            strategy=strategy # 检索策略
+        )
+        # 3.3 构建上下文文本 🔙 将文档列表的page_content属性拼接位字符串.
+        if context_docs: # 每个文档占一段, 用两个换行分割
+            context = '\n\n'.join([doc.page_content for doc in context_docs])
+            logger.info(f'最终上下文文档: {len(context_docs)} 个, 总长度: {len(context)} 字')
+        else: # 若未检索到文档, 上下文为空字符串.
+            context = ''
+            logger.info(f'未检索到文档, 上下文为空字符串')
+        # 3.4 提示词
+        prompt_input = prompt.format(
+            history=history_context, # 对话历史
+            context=context,        # 上下文
+            question=query,         #  问题
+            phone=Config.CUSTOMER_SERVICE_PHONE  # 客服电话
+        )
+        # 3.5 大模型生成答案，基于上下文、历史对话
+        try:
+            for chunk in self.llm.stream(prompt_input):
+                yield chunk.content
+            processing_time = time.time() - start_time
+            logger.info(f'查询处理完成, 耗时: {processing_time:.2f}秒, 查询内容为: {query}')
+        except Exception as e:
+            processing_time = time.time() - start_time
+            logger.error(f"调用LLM失败: {e}，耗时: {processing_time:.2f}秒")
+            logger.error(traceback.format_exc())
+            # TODO 整个函数都yield !
+            yield f'抱歉, 处理您的专业咨询时出错, 请联系人工客服: {Config.CUSTOMER_SERVICE_PHONE}'
 
 
     def _test_GENERATE_ANSWER_WITHHISTORY(

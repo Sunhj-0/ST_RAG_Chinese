@@ -13,7 +13,7 @@ import numpy as np  # 用于处理数组
 from langchain_core.documents import Document
 from langchain_core.document_loaders import BaseLoader
 
-from _edu_ocr import get_ocr
+from rag.document_loaders._ocr import get_ocr
 
 
 class OCRDOCLoader(BaseLoader):

@@ -2,7 +2,7 @@ from typing import Iterator
 from langchain_core.documents import Document
 from langchain_core.document_loaders import BaseLoader
 
-from _edu_ocr import get_ocr
+from rag.document_loaders._ocr import get_ocr
 
 class OCRIMGLoader(BaseLoader):
     """An example document loader that reads a file line by line."""

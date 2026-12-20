@@ -5,11 +5,11 @@ from base import Config, logger
 from langchain_core.documents import Document
 
 # todo 导入自定义的文档加载器和文档分割器
-from rag_qa.edu_document_loaders import (
+from rag.document_loaders import (
     OCRDOCLoader, OCRPDFLoader, OCRIMGLoader,
     OCRPPTLoader, TextLoader, UnstructuredMarkdownLoader
 )
-from rag_qa.edu_text_spliter import (
+from rag.text_spliter import (
     ChineseRecursiveTextSplitter, MarkdownTextSplitter
 )
 
