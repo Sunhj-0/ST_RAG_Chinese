@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from scipy.sparse import csr_array
+
 from base.config import Settings
 from rag.core import embedding_provider, prompts, rag_system, strategy_selector, vector_store
 
@@ -18,14 +20,29 @@ class RagTest(unittest.TestCase):
         for module in (embedding_provider, prompts, rag_system, vector_store):
             self.enterContext(patch.object(module, "Config", self.cfg))
 
-    def test_ollama_config(self):
-        with patch.object(embedding_provider, "OllamaEmbeddings") as client:
-            self.addCleanup(embedding_provider._client.cache_clear)
+    def test_txt_encodings(self):
+        from rag.core import process_documents
+
+        folder = Path(self.cfg.DATA_DIR)
+        folder.mkdir(parents=True, exist_ok=True)
+        for encoding in ("utf-8-sig", "gb18030"):
+            (folder / f"{encoding}.txt").write_text("巴蜀与唐门", encoding=encoding)
+        with patch.object(process_documents, "logger"), patch.object(process_documents, "Config", self.cfg):
+            docs = process_documents.process_documents(str(folder))
+        self.assertEqual([d.page_content for d in docs], ["巴蜀与唐门"] * 2)
+        self.assertEqual(len({d.metadata["parent_id"] for d in docs}), 2)
+
+    def test_local_model_config(self):
+        with patch.object(embedding_provider, "_client") as client:
             embedding_provider.get_embeddings()
-            client.assert_called_with(base_url="http://127.0.0.1:11434", model="bge-m3")
-            self.cfg.update({"model": {"ollama_base_url": "http://localhost:1234"}})
+            client.assert_called_with(str(self.cfg.root / "rag/models/bge_m3"), "cpu")
+            self.cfg.update({"device": {"device": "cuda"}})
             embedding_provider.get_embeddings()
-            client.assert_called_with(base_url="http://localhost:1234", model="bge-m3")
+            client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cuda")
+
+    def test_sparse_rows(self):
+        matrix = csr_array([[0, 0.5, 0], [1, 0, 2]])
+        self.assertEqual(list(embedding_provider.sparse_rows(matrix)), [{1: 0.5}, {0: 1, 2: 2}])
 
     def test_rerank_switch(self):
         hits = [{"entity": {"parent_id": s, "parent_content": s}} for s in "aabc"]
@@ -61,10 +78,11 @@ class RagTest(unittest.TestCase):
 
     def test_hybrid_modes(self):
         model = self.enterContext(patch.object(vector_store, "get_embeddings")).return_value
-        model.embed_query.return_value = [0.1, 0.2]
-        model.embed_documents.return_value = [[0.1, 0.2]]
+        model.dim = {"dense": 2}
+        model.encode_queries.return_value = model.encode_documents.return_value = {
+            "dense": [[0.1, 0.2]], "sparse": csr_array([[0, 0.5]])
+        }
         self.enterContext(patch.object(vector_store, 'logger'))
-        self.enterContext(patch.object(vector_store, 'sparse_vectors', return_value=[{1: 0.5}]))
         client_class = vector_store.MilvusClient
         client = self.enterContext(patch.object(vector_store, "MilvusClient")).return_value
         client.has_collection.return_value = False

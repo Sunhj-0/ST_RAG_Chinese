@@ -6,19 +6,19 @@ from langchain_core.documents import Document
 from pymilvus import AnnSearchRequest, DataType, Function, FunctionType, MilvusClient, WeightedRanker
 
 from base import Config, logger
-from rag.core.embedding_provider import get_embeddings, sparse_vectors
+from rag.core.embedding_provider import get_embeddings, sparse_rows
 
 
 def get_vector_store():
     mode = Config.HYBRID_MODE
     collection = Config.MILVUS_BM25_COLLECTION if mode == "dense_bm25" else Config.MILVUS_COLLECTION
     return _store(Config.MILVUS_HOST, Config.MILVUS_PORT, Config.MILVUS_DATABASE,
-                  collection, mode, Config.OLLAMA_BASE_URL, Config.EMBEDDING_MODEL)
+                  collection, mode, Config.EMBEDDING_MODEL_PATH, Config.DEVICE)
 
 
 @lru_cache(maxsize=1)
-def _store(host, port, database, collection, mode, base_url, model):
-    return VectorStore(host, port, database, collection, mode, base_url, model)
+def _store(host, port, database, collection, mode, path, device):
+    return VectorStore(host, port, database, collection, mode, path, device)
 
 
 @lru_cache(maxsize=1)
@@ -46,19 +46,18 @@ def _rank_parents(query, hits):
 
 class VectorStore:
     def __init__(self, host=None, port=None, database=None, collection_name=None,
-                 mode=None, base_url=None, model=None):
+                 mode=None, path=None, device=None):
         self.bm25 = (mode or Config.HYBRID_MODE) == "dense_bm25"
         self.collection_name = collection_name or (
             Config.MILVUS_BM25_COLLECTION if self.bm25 else Config.MILVUS_COLLECTION
         )
-        self.embedding_function = get_embeddings(base_url, model)
+        self.embedding_function = get_embeddings(path, device)
         self.client = MilvusClient(
             uri=f"http://{host or Config.MILVUS_HOST}:{port or Config.MILVUS_PORT}",
             db_name=database or Config.MILVUS_DATABASE,
         )
         if not self.client.has_collection(self.collection_name):
-            dim = len(self.embedding_function.embed_query("记忆"))
-            self._create_collection(dim)
+            self._create_collection(self.embedding_function.dim["dense"])
         self.client.load_collection(self.collection_name)
 
     def _create_collection(self, dim):
@@ -88,9 +87,9 @@ class VectorStore:
         for start in range(0, len(documents), 32):
             batch = documents[start:start + 32]
             texts = [doc.page_content for doc in batch]
-            vectors = self.embedding_function.embed_documents(texts)
+            vectors = self.embedding_function.encode_documents(texts)
             rows = []
-            for doc, vector in zip(batch, vectors, strict=True):
+            for doc, vector in zip(batch, vectors['dense'], strict=True):
                 meta = doc.metadata
                 source = meta.get("source", "unknown")
                 key = f"{source}\0{doc.page_content}"
@@ -104,22 +103,22 @@ class VectorStore:
                     "timestamp": meta.get("timestamp", "unknown"),
                 })
             if not self.bm25:
-                for row, sparse in zip(rows, sparse_vectors(texts), strict=True):
+                for row, sparse in zip(rows, sparse_rows(vectors["sparse"]), strict=True):
                     row["sparse_vector"] = sparse
             self.client.upsert(collection_name=self.collection_name, data=rows)
         logger.info("已写入 %d 个文档块", len(documents))
 
     def hybrid_search_with_rerank(self, query, k=None, source_filter=None):
         k = Config.RETRIEVAL_K if k is None else k
-        vector = self.embedding_function.embed_query(query)
+        vectors = self.embedding_function.encode_queries([query])
         expr = f"source == {json.dumps(source_filter, ensure_ascii=False)}" if source_filter else ""
         fields = ["parent_id", "parent_content", "source", "timestamp"]
         dense = AnnSearchRequest(
-            data=[vector], anns_field="dense_vector", expr=expr, limit=Config.DENSE_K or k,
+            data=vectors["dense"], anns_field="dense_vector", expr=expr, limit=Config.DENSE_K or k,
             param={"metric_type": "IP", "params": {"nprobe": Config.NPROBE}},
         )
         sparse = AnnSearchRequest(
-            data=[query] if self.bm25 else sparse_vectors([query]),
+            data=[query] if self.bm25 else list(sparse_rows(vectors["sparse"])),
             anns_field="sparse_vector", expr=expr, limit=Config.SPARSE_K or k,
             param={"metric_type": "BM25", "params": {}} if self.bm25 else {
                 "metric_type": "IP", "params": {"drop_ratio_search": Config.SPARSE_DROP_RATIO},

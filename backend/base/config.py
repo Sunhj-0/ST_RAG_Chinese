@@ -106,8 +106,6 @@ class Settings:
             LLM_MODEL=model["dashscope_model"],
             DASHSCOPE_API_KEY=model.get("dashscope_api_key") or os.getenv(model["env_api_key"]),
             DASHSCOPE_BASE_URL=model["dashscope_base_url"],
-            OLLAMA_BASE_URL=model["ollama_base_url"],
-            EMBEDDING_MODEL=model["embedding_model"],
             EMBEDDING_MODEL_PATH=str(self.root / model["embedding_path"]),
             RERANK_MODEL_PATH=str(self.root / model["rerank_path"]),
             RERANK_ENABLED=retrieval.getboolean("rerank_enabled"),

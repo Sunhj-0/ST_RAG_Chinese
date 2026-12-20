@@ -40,10 +40,14 @@ def load_documents_from_directory(directory_path):
                 try:
                     loader_class = document_loaders[file_extension]
                     if file_extension == ".txt":
-                        loader = loader_class(file_path, encoding="utf-8")
+                        try:
+                            loaded_docs = loader_class(file_path, encoding="utf-8-sig").load()
+                        except RuntimeError as exc:
+                            if not isinstance(exc.__cause__, UnicodeDecodeError):
+                                raise
+                            loaded_docs = loader_class(file_path, encoding="gb18030").load()
                     else:
-                        loader = loader_class(file_path)
-                    loaded_docs = loader.load()
+                        loaded_docs = loader_class(file_path).load()
                     for doc in loaded_docs:
                         doc.metadata["source"] = source
                         doc.metadata["file_path"] = file_path
