@@ -27,18 +27,13 @@ document_loaders = {
 
 def load_documents_from_directory(directory_path, *, strict=False):
     documents = []
-    # 仅保留旧主键的计算方式，避免更新已有集合时插入重复记录。
-    sources = Config.VALID_SOURCES
+
     def fail(error):
         raise error
 
     for root, folders, files in os.walk(directory_path, onerror=fail if strict else None):
         files.sort()
         folders.sort()
-        folder = os.path.relpath(root, directory_path).split(os.sep)[0]
-        source = folder if folder in sources else folder.removesuffix("_data")
-        if source not in sources:
-            source = sources[0]
         for file in files:
             file_path = os.path.join(root, file)
             file_extension = os.path.splitext(file_path)[1].lower()
@@ -58,7 +53,6 @@ def load_documents_from_directory(directory_path, *, strict=False):
                         raise ValueError("文件没有可提取的文本")
                     for doc in loaded_docs:
                         doc.metadata.pop("source", None)
-                        doc.metadata["id_namespace"] = source
                         doc.metadata["file_path"] = file_path
                         doc.metadata["timestamp"] = datetime.now().isoformat()
                     documents.extend(loaded_docs)
@@ -119,7 +113,8 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
 
         parent_docs = parent_splitter_to_use.split_documents([doc])
         for j, parent_doc in enumerate(parent_docs):
-            identity = (doc.metadata.get("id_namespace", "memory"), doc.metadata["file_path"], j, parent_doc.page_content)
+            # 保持历史主键哈希的固定前缀，避免同名更新产生重复记录。
+            identity = ("memory", doc.metadata["file_path"], j, parent_doc.page_content)
             if doc.metadata["file_offset"]:
                 identity += (doc.metadata["file_offset"],)
             parent_id = hashlib.sha256(repr(identity).encode()).hexdigest()
@@ -142,7 +137,7 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
     # 保留原来的内容主键，同时为其他位置的相同文本分配独立主键。
     seen = set()
     for chunk in child_chunks:
-        key = (chunk.metadata.get("id_namespace", "memory"), chunk.page_content)
+        key = chunk.page_content
         if key in seen:
             chunk.metadata["duplicate_id"] = chunk.metadata["id"]
         seen.add(key)

@@ -1,4 +1,5 @@
 import hashlib
+import re
 from functools import lru_cache
 
 import numpy as np
@@ -10,8 +11,12 @@ from rag.core.embedding_provider import get_embeddings, sparse_rows
 
 
 def document_id(doc):
-    key = f"{doc.metadata.get('id_namespace', 'memory')}\0{doc.page_content}"
+    # 固定的旧主键前缀，仅用于兼容历史记录。
+    key = f"memory\0{doc.page_content}"
     return doc.metadata.get("duplicate_id") or hashlib.sha256(key.encode()).hexdigest()
+
+
+COLLECTION_PATTERN = r"^[a-zA-Z_][a-zA-Z_0-9]{0,254}$"
 
 
 def database_client():
@@ -30,17 +35,19 @@ def drop_collection(name):
         client.close()
 
 
-def get_vector_store(collection=None, *, create=True, mode=None):
+def get_vector_store(collection, *, create=False, mode=None, update=False):
     mode = mode or Config.HYBRID_MODE
-    default = Config.MILVUS_BM25_COLLECTION if mode in ("bm25", "dense_bm25") else Config.MILVUS_COLLECTION
+    if create:
+        # 每次写入都重新核对目标和结构，不能复用上一次确认的写入权限。
+        _store.cache_clear()
+        return VectorStore(collection_name=collection, mode=mode, create=True, update=update)
     return _store(Config.MILVUS_HOST, Config.MILVUS_PORT, Config.MILVUS_DATABASE,
-                  collection or default, mode, Config.EMBEDDING_MODEL_PATH, Config.DEVICE,
-                  Config.DENSE_INDEX, create)
+                  collection, mode, Config.EMBEDDING_MODEL_PATH, Config.DEVICE)
 
 
 @lru_cache(maxsize=1)
-def _store(host, port, database, collection, mode, path, device, index, create):
-    return VectorStore(host, port, database, collection, mode, path, device, index, create)
+def _store(host, port, database, collection, mode, path, device):
+    return VectorStore(host, port, database, collection, mode, path, device)
 
 
 @lru_cache(maxsize=1)
@@ -68,43 +75,66 @@ def _rank_parents(query, hits):
 
 class VectorStore:
     def __init__(self, host=None, port=None, database=None, collection_name=None,
-                 mode=None, path=None, device=None, index=None, create=True):
+                 mode=None, path=None, device=None, index=None, create=False, update=False):
+        if not collection_name or not re.fullmatch(COLLECTION_PATTERN, collection_name):
+            raise ValueError("请明确指定有效的集合名称")
+        self.writable = create
         self.mode = mode or Config.HYBRID_MODE
         self.bm25 = self.mode in ("dense_bm25", "bm25")
         self.index = index or Config.DENSE_INDEX
         self.has_progress = True
-        self.collection_name = collection_name or (
-            Config.MILVUS_BM25_COLLECTION if self.bm25 else Config.MILVUS_COLLECTION
-        )
+        self.collection_name = collection_name
         self.path, self.device = path, device
         self.client = MilvusClient(
             uri=f"http://{host or Config.MILVUS_HOST}:{port or Config.MILVUS_PORT}",
             db_name=database or Config.MILVUS_DATABASE,
         )
-        if not self.client.has_collection(self.collection_name):
-            if not create:
-                raise ValueError("集合不存在，请先向量化或选择其他集合")
+        try:
+            self._open(create, update)
+        except Exception:
+            self.client.close()
+            raise
+
+    def _open(self, create, update):
+        name = self.collection_name
+        if not self.client.has_collection(name):
+            if not create or update:
+                raise ValueError("集合不存在，请刷新列表后重试")
             self._create_collection(self.embedding_function.dim["dense"])
         else:
-            name = self.collection_name
-            fields = {f["name"] for f in self.client.describe_collection(name)["fields"]}
+            if create and not update:
+                raise ValueError("集合已存在，请再次确认按主键更新")
+            schema = self.client.describe_collection(name)
+            fields = {f["name"]: f for f in schema["fields"]}
             required = {"id", "text", "source", "timestamp", "parent_id", "parent_content",
                         "dense_vector", "sparse_vector"}
-            if not required <= fields:
+            if not required <= fields.keys():
                 raise ValueError("所选集合与本扩展的字段不兼容")
             self.has_progress = "progress" in fields
             if create and not self.has_progress:
                 raise ValueError("旧集合缺少进度字段，请使用新名称重新入库")
             dense = self.client.describe_index(name, "dense_vector")
             sparse = self.client.describe_index(name, "sparse_vector")
-            if not dense or not sparse or dense["index_type"] not in ("FLAT", "IVF_FLAT", "HNSW"):
+            if (not dense or not sparse or dense["index_type"] not in ("FLAT", "IVF_FLAT", "HNSW")
+                    or dense["metric_type"] != "IP"):
                 raise ValueError("不支持的集合索引")
             if create and dense["index_type"] != self.index:
                 raise ValueError("已有集合索引不同，请更换名称或匹配原索引")
             self.index = dense["index_type"]
             if (create or self.mode != "dense") and sparse["metric_type"] != ("BM25" if self.bm25 else "IP"):
                 raise ValueError("稀疏类型不匹配，请切换集合或模式")
-        self.client.load_collection(self.collection_name)
+            if create:
+                if (schema.get("auto_id") or not fields["id"].get("is_primary")
+                        or fields["progress"]["type"] != DataType.DOUBLE
+                        or fields["dense_vector"]["type"] != DataType.FLOAT_VECTOR
+                        or fields["sparse_vector"]["type"] != DataType.SPARSE_FLOAT_VECTOR
+                        or any(fields[key]["type"] != DataType.VARCHAR
+                               for key in required - {"dense_vector", "sparse_vector"})
+                        or int(fields["source"]["params"]["max_length"]) < len(name)):
+                    raise ValueError("已有集合字段类型或主键不兼容，请更换集合")
+                if int(fields["dense_vector"]["params"]["dim"]) != self.embedding_function.dim["dense"]:
+                    raise ValueError("已有集合向量维度与当前模型不匹配")
+        self.client.load_collection(name)
 
     @property
     def embedding_function(self):
@@ -136,6 +166,8 @@ class VectorStore:
         self.client.create_collection(collection_name=self.collection_name, schema=schema, index_params=indexes)
 
     def add_documents(self, documents):
+        if not self.writable:
+            raise ValueError("检索连接不允许写入集合")
         for start in range(0, len(documents), 32):
             batch = documents[start:start + 32]
             texts = [doc.page_content for doc in batch]

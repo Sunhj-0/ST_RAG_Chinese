@@ -1,6 +1,6 @@
 """本地 SillyTavern RAG 服务。使用单个 Uvicorn worker。"""
 import os
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal
@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 from base import Config, logger
-from rag.core.vector_store import database_client, document_id, drop_collection, get_vector_store
+from rag.core.vector_store import COLLECTION_PATTERN, database_client, document_id, drop_collection, get_vector_store
 
 app = FastAPI(title="ST RAG 中文检索")
 app.add_middleware(
@@ -46,20 +46,20 @@ class Retrieval(BaseModel):
     chunk_overlap: int = Field(ge=0, le=15999)
 
 
-CollectionName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z_0-9]{0,254}$")]
+CollectionName = Annotated[str, Field(pattern=COLLECTION_PATTERN)]
 
 
 class IndexRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    collection: CollectionName | None = None
-    mode: Literal["dense_sparse", "dense_bm25"] | None = None
+    collection: CollectionName
+    mode: Literal["dense_sparse", "dense_bm25"] = "dense_sparse"
+    confirm_update: CollectionName | None = None
 
 
 class Query(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=1, max_length=4096)
-    source: CollectionName | None = None  # collection 的兼容别名
-    collection: CollectionName | None = None
+    collection: CollectionName
     progress_min: float = Field(default=0, ge=0, le=1)
     progress_max: float = Field(default=1, ge=0, le=1)
 
@@ -105,22 +105,29 @@ def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all")
 
 @app.get("/api/collections")
 def collections():
-    with exclusive():
-        try:
-            client = database_client()
-            try:
-                names = sorted(client.list_collections())
-                indexes = {}
-                for name in names:
-                    if "dense_vector" in client.list_indexes(name):
+    try:
+        with closing(database_client()) as client:
+            names = sorted(client.list_collections())
+            indexes = {}
+            details = {}
+            for name in names:
+                # 单个外部集合缺少索引或元数据不可读时，仍应显示所有真实名称。
+                info = details[name] = {}
+                try:
+                    info["rows"] = client.get_collection_stats(name)["row_count"]
+                    fields = client.describe_collection(name)["fields"]
+                    info["progress"] = any(f["name"] == "progress" for f in fields)
+                    available = client.list_indexes(name)
+                    if "dense_vector" in available:
                         indexes[name] = client.describe_index(name, "dense_vector")["index_type"]
-            finally:
-                client.close()
-            return {"names": names, "indexes": indexes, "defaults": {"dense_sparse": Config.MILVUS_COLLECTION,
-                                                  "dense_bm25": Config.MILVUS_BM25_COLLECTION}}
-        except Exception as exc:
-            logger.exception("读取集合失败")
-            raise HTTPException(503, "无法读取 Milvus 集合") from exc
+                    if "sparse_vector" in available:
+                        info["sparse_metric"] = client.describe_index(name, "sparse_vector")["metric_type"]
+                except Exception:
+                    logger.warning("集合 %s 的部分信息无法读取", name, exc_info=True)
+            return {"database": Config.MILVUS_DATABASE, "names": names, "indexes": indexes, "details": details}
+    except Exception as exc:
+        logger.exception("读取集合失败")
+        raise HTTPException(503, "无法读取 Milvus 集合") from exc
 
 
 @app.delete("/api/collections/{name}")
@@ -141,12 +148,10 @@ def delete_collection(name: CollectionName, confirm: CollectionName):
 @app.post("/api/recall")
 def recall(data: Query):
     with exclusive():
-        if data.source and data.collection and data.source != data.collection:
-            raise HTTPException(422, "来源与检索集合必须是同一集合名")
         if data.progress_min > data.progress_max:
             raise HTTPException(422, "进度起点不能超过终点")
         try:
-            store = get_vector_store(data.collection or data.source, create=False)
+            store = get_vector_store(data.collection, create=False)
             docs = store.hybrid_search_with_rerank(data.query,
                                                    progress_min=data.progress_min, progress_max=data.progress_max)
         except ValueError as exc:
@@ -175,14 +180,16 @@ def ingest(request):
     if not docs:
         raise ValueError("文档目录为空")
     job.update(total=len(docs), message="正在写入")
-    store = get_vector_store(request.collection, mode=request.mode)
-    for start in range(0, len(docs), 32):
-        batch = docs[start:start + 32]
-        store.add_documents(batch)
-        job.update(done=start + len(batch))
-    job.update(message="正在核对主键和父块")
-    store.client.flush(store.collection_name)
-    verify(store, docs)
+    store = get_vector_store(request.collection, create=True, mode=request.mode,
+                             update=request.confirm_update is not None)
+    with closing(store.client):
+        for start in range(0, len(docs), 32):
+            batch = docs[start:start + 32]
+            store.add_documents(batch)
+            job.update(done=start + len(batch))
+        job.update(message="正在核对主键和父块")
+        store.client.flush(store.collection_name)
+        verify(store, docs)
 
 
 def run_job(request):
@@ -205,9 +212,23 @@ def progress():
 def start(tasks: BackgroundTasks, request: IndexRequest):
     if not operation.acquire(blocking=False):
         raise HTTPException(409, "已有任务正在执行")
-    job.update(state="running", done=0, total=0, message="正在读取文档")
-    tasks.add_task(run_job, request)
-    return progress()
+    try:
+        with closing(database_client()) as client:
+            exists = request.collection in client.list_collections()
+        if exists and request.confirm_update != request.collection:
+            raise HTTPException(409, "集合已存在，请再次确认按主键更新")
+        if not exists and request.confirm_update is not None:
+            raise HTTPException(409, "待更新集合已不存在，请刷新后重新确认")
+        job.update(state="running", done=0, total=0, collection=request.collection, message="正在读取文档")
+        tasks.add_task(run_job, request)
+        return progress()
+    except HTTPException:
+        operation.release()
+        raise
+    except Exception as exc:
+        operation.release()
+        logger.exception("检查写入集合失败")
+        raise HTTPException(503, "无法检查 Milvus 集合") from exc
 
 
 if __name__ == "__main__":

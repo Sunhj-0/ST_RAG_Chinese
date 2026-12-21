@@ -30,9 +30,7 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(self.cfg.local_path.exists())
         self.cfg.update({"retrieval": {"rerank_enabled": True}})
         self.assertNotIn("retrieval_k", self.cfg.local_path.read_text(encoding="utf8"))
-        self.cfg.update({"app": {"valid_sources": ["memory", "角色"]}})
         self.assertTrue(self.cfg.RERANK_ENABLED)
-        self.assertEqual(self.cfg.VALID_SOURCES[-1], "角色")
         self.cfg.update({"retrieval": {"rerank_enabled": None}})
         self.assertFalse(self.cfg.RERANK_ENABLED)
         self.cfg.local_path.write_text("[retrieval]\nretrieval_k=8\n", encoding="utf8")
@@ -79,3 +77,14 @@ class SettingsTest(unittest.TestCase):
         self.assertNotIn("dashscope_api_key", snapshot["model"])
         self.assertNotIn("password", snapshot["mysql"])
         self.assertEqual(self.cfg.DASHSCOPE_API_KEY, "private")
+
+    def test_ignore_obsolete_defaults(self):
+        self.cfg.local_path.parent.mkdir(exist_ok=True)
+        self.cfg.local_path.write_text(
+            "[milvus]\ncollection_name=book\nbm25_collection_name=book\n[app]\nvalid_sources=invalid\n",
+            encoding="utf8")
+        self.cfg.reload()
+        self.assertFalse(hasattr(self.cfg, "MILVUS_COLLECTION"))
+        self.assertFalse(hasattr(self.cfg, "VALID_SOURCES"))
+        self.cfg.update({"retrieval": {"candidate_m": 2}})
+        self.assertNotIn("collection_name", self.cfg.local_path.read_text(encoding="utf8"))

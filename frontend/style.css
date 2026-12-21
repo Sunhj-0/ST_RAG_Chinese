@@ -357,6 +357,11 @@
 
 #ci-menu textarea { display: block; width: 100%; resize: vertical; margin: 4px 0 10px; }
 #ci-menu [hidden] { display: none !important; }
+#ci-menu #ci-catalog summary { overflow-wrap: anywhere; }
+#ci-menu #ci-catalog select { padding: 4px; height: auto; margin-bottom: 6px; }
+#ci-menu #ci-catalog option { padding: 6px; }
+#ci-menu #ci-catalog option:checked { background: var(--ci-accent); color: var(--ci-bg); }
+#ci-menu #ci-description:not(:empty) { display: block; margin-bottom: 8px; }
 #ci-menu #ci-delete { margin-top: 8px; color: #f08080; }
 #ci-menu .ci-track { position: relative; height: 32px; }
 #ci-menu .ci-track::before {

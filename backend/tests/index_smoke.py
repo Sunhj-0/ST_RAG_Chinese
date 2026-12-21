@@ -23,8 +23,12 @@ def main():
             if client.has_collection(name):
                 raise RuntimeError("测试名称已存在")
             try:
-                writer = VectorStore(collection_name=name, mode="dense_" + kind, index=index)
+                writer = VectorStore(collection_name=name, mode="dense_" + kind, index=index, create=True)
                 writer.add_documents(docs)
+                client.flush(name, timeout=60)
+                updater = VectorStore(collection_name=name, mode="dense_" + kind, index=index,
+                                      create=True, update=True)
+                updater.add_documents(docs)
                 client.flush(name, timeout=60)
                 rows = client.query(name, filter="", output_fields=["source"], limit=4, consistency_level="Strong")
                 assert [row["source"] for row in rows] == [name] * 4

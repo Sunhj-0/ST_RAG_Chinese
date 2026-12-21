@@ -12,14 +12,14 @@ test('校验后端地址和端口', () => {
 });
 
 test('默认关闭；启用后注入两种提示词，限制字数、去重并容忍后端离线', async t => {
-    const config = { host: '192.168.31.61', port: 18001, enabled: true, budget: 2, source: 'memory' };
+    const config = { host: '192.168.31.61', port: 18001, enabled: true, budget: 2, collection: 'book', source: 'memory' };
     globalThis.localStorage = { getItem: () => JSON.stringify(config) };
     t.after(() => { delete globalThis.localStorage; });
     const disabled = await import('../frontend/rag.js');
     const enabled = await import('../frontend/rag.js?enabled');
     const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
         assert.equal(url, 'http://192.168.31.61:18001/api/recall');
-        assert.deepEqual(JSON.parse(options.body), { query: '问题' });
+        assert.deepEqual(JSON.parse(options.body), { query: '问题', collection: 'book' });
         return Response.json({ items: [{ text: '资料多余' }] });
     });
     const chat = [{ role: 'user', content: '问题' }];
@@ -65,4 +65,75 @@ test('自定义提示词和集合进度用于聊天注入', async t => {
     const chat = [{ role: 'user', content: '问题' }];
     await rag.injectRecall(chat, {});
     assert.equal(chat[0].content, '开始\n段落\n结束\n');
+});
+
+test('没有明确集合时不发起召回，也不使用旧来源或预设', async t => {
+    globalThis.localStorage = { getItem: () => JSON.stringify({ enabled: true, source: 'memory' }) };
+    t.after(() => { delete globalThis.localStorage; });
+    const rag = await import('../frontend/rag.js?noCollection');
+    const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ items: [] }));
+    await rag.injectRecall([{ role: 'user', content: '问题' }], {});
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('展开集合栏重新读取实际列表，切换模式不换集合，同名写入需确认', async t => {
+    let settings = { collection: 'missing', enabled: true };
+    let names = ['book'];
+    const requests = [];
+    const answers = [];
+    globalThis.localStorage = {
+        getItem: () => JSON.stringify(settings),
+        setItem: (_, value) => { settings = JSON.parse(value); },
+    };
+    globalThis.Option = class {
+        constructor(text, value) { Object.assign(this, { text, value }); }
+    };
+    globalThis.confirm = () => answers.shift();
+    t.after(() => {
+        delete globalThis.localStorage;
+        delete globalThis.Option;
+        delete globalThis.confirm;
+    });
+    const { mountMenu } = await import('../frontend/rag.js?menu');
+    const nodes = {};
+    const node = name => nodes[name] ??= {
+        value: '', style: {}, parentElement: { firstChild: {}, style: { setProperty() {} } },
+        get valueAsNumber() { return Number(this.value); },
+        reportValidity() { return true; },
+        replaceChildren(...options) { this.options = options; this.value = ''; },
+    };
+    const form = {
+        elements: new Proxy({}, { get: (_, name) => node(name) }),
+        querySelector: node,
+    };
+    const config = { retrieval: { hybrid_mode: 'dense_sparse', dense_index: 'FLAT' }, rerank_available: true };
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const path = new URL(url).pathname;
+        if (path === '/api/config') return Response.json(config);
+        if (path === '/api/collections') return Response.json({ database: 'strag', names, indexes: {} });
+        if (options.method === 'POST') requests.push(JSON.parse(options.body));
+        return Response.json({ state: 'idle', message: '' });
+    });
+    await mountMenu(form, () => {}, () => {})();
+    assert.equal(settings.collection, '');
+    assert.equal(settings.enabled, false);
+    assert.equal(node('#ci-test').disabled, true);
+    names = ['book', 'book2'];
+    node('#ci-catalog').open = true;
+    await node('#ci-catalog').ontoggle();
+    assert.deepEqual(node('collection').options.map(option => option.value), names);
+    node('collection').value = 'book';
+    node('collection').onchange();
+    node('hybrid_mode').value = 'bm25';
+    node('hybrid_mode').onchange();
+    assert.equal(settings.collection, 'book');
+    node('destination').value = 'book2';
+    node('kind').value = 'dense_sparse';
+    answers.push(true, false);
+    await node('#ci-index').onclick();
+    assert.equal(requests.length, 0);
+    answers.push(true, true);
+    await node('#ci-index').onclick();
+    assert.deepEqual(requests, [{ collection: 'book2', mode: 'dense_sparse', confirm_update: 'book2' }]);
+    assert.equal(settings.collection, 'book');
 });

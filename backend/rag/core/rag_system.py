@@ -9,7 +9,7 @@ class RAGSystem:
     def __init__(self):
         self.strategy_selector = StrategySelector()
 
-    def _retrieve_entry(self, query, collection=None, strategy=None):
+    def _retrieve_entry(self, query, collection, strategy=None):
         strategy = strategy or self.strategy_selector.select_strategy(query)
         templates = {
             "回溯问题检索": RAGPrompts.backtracking_prompt,
@@ -46,7 +46,7 @@ class RAGSystem:
         docs = self._retrieve_entry(query, collection, strategy)
         return "\n\n".join(doc.page_content for doc in docs)
 
-    def generate_answer(self, query, collection=None):
+    def generate_answer(self, query, collection):
         context = self._context(query, collection)
         prompt = RAGPrompts.rag_prompt().format(context=context, question=query)
         try:
@@ -55,7 +55,7 @@ class RAGSystem:
             logger.exception("生成回答失败")
             return "生成回答失败，请稍后重试。"
 
-    def generate_answer_withhistory(self, query, collection=None, history=None):
+    def generate_answer_withhistory(self, query, collection, history=None):
         recent = history[-5:] if isinstance(history, list) else []
         turn = RAGPrompts.history_turn_prompt()
         dialogue = "\n".join(

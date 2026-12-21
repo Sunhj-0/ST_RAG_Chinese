@@ -68,11 +68,11 @@ class RagTest(unittest.TestCase):
         llm.stream.return_value = [Mock(content="好")]
         system = rag_system.RAGSystem()
         self.cfg.update({"prompts": {"strategy": "选择 {query}", "rag": "{context} / {question}"}})
-        system.generate_answer("今天")
+        system.generate_answer("今天", "book")
         self.assertEqual(llm.invoke.call_args_list[0].args, ("选择 今天",))
         llm.invoke.assert_called_with("雨天 / 今天")
         history = [{"question": "去哪", "answer": "湖边"}]
-        self.assertEqual(list(system.generate_answer_withhistory("几点", history=history)), ["好"])
+        self.assertEqual(list(system.generate_answer_withhistory("几点", "book", history=history)), ["好"])
         self.assertIn("湖边", llm.stream.call_args.args[0])
         self.assertEqual(store.hybrid_search_with_rerank.call_args.args[0], "去哪\n\n几点")
 
@@ -93,7 +93,7 @@ class RagTest(unittest.TestCase):
         self.addCleanup(vector_store._store.cache_clear)
         for mode in ("dense_sparse", "dense_bm25"):
             self.cfg.update({"retrieval": {"hybrid_mode": mode}})
-            store = vector_store.get_vector_store()
+            store = vector_store.get_vector_store("book", create=True)
             schema = client.create_collection.call_args.kwargs["schema"]
             schema.verify()
             self.assertEqual(bool(schema.functions), mode == "dense_bm25")
@@ -123,3 +123,21 @@ class RagTest(unittest.TestCase):
         with patch.object(process_documents, "load_documents_from_directory", return_value=pages):
             docs = process_documents.process_documents(".", 6, 4, 1)
         self.assertEqual([d.metadata["progress"] for d in docs], [0, 3/12, 5/12, 8/12])
+
+    def test_no_implicit_create_or_update(self):
+        with patch.object(vector_store, "MilvusClient") as client:
+            with self.assertRaises(ValueError):
+                vector_store.get_vector_store("")
+            client.return_value.has_collection.return_value = False
+            with self.assertRaisesRegex(ValueError, "集合不存在"):
+                vector_store.get_vector_store("book")
+            with self.assertRaisesRegex(ValueError, "集合不存在"):
+                vector_store.get_vector_store("book", create=True, update=True)
+            client.return_value.create_collection.assert_not_called()
+            client.return_value.has_collection.return_value = True
+            with self.assertRaisesRegex(ValueError, "确认"):
+                vector_store.get_vector_store("book", create=True)
+            client.return_value.describe_collection.return_value = {"fields": []}
+            with self.assertRaisesRegex(ValueError, "不兼容"):
+                vector_store.get_vector_store("book", create=True, update=True)
+            client.return_value.upsert.assert_not_called()

@@ -6,6 +6,7 @@ let connection = defaults;
 try {
     connection = { ...defaults, ...JSON.parse(localStorage.getItem(key)) };
     delete connection.source; // 旧版目录分类不能用作集合名
+    if (!connection.collection) connection.enabled = false;
 } catch { /* 无持久存储时使用本机默认值 */ }
 
 export function endpoint({ host, port }) {
@@ -21,12 +22,15 @@ export function endpoint({ host, port }) {
 
 async function api(path, method = 'GET', body, target = connection) {
     const response = await fetch(endpoint(target) + '/api/' + path, {
-        method, redirect: 'error', signal: AbortSignal.timeout(15000),
+        method, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15000),
         headers: body ? { 'Content-Type': 'application/json' } : {},
         body: JSON.stringify(body),
     });
     const data = await response.json();
     if (!response.ok) {
+        if (response.status === 404 && path === 'collections') {
+            throw new Error('后端缺少集合列表接口，请重启或更新 ST RAG 后端');
+        }
         const detail = data.detail;
         throw new Error(Array.isArray(detail) ? detail.map(e => e.loc.at(-1) + ' ' + e.msg).join('，')
             : detail || '请求失败');
@@ -36,8 +40,8 @@ async function api(path, method = 'GET', body, target = connection) {
 
 const injected = new WeakSet();
 function queryBody(query, target = connection) {
-    const body = { query };
-    if (target.collection) body.collection = target.collection;
+    if (!target.collection) throw new Error('请先选择检索集合');
+    const body = { query, collection: target.collection };
     if (target.lower || target.upper !== 100) {
         body.progress_min = target.lower / 100;
         body.progress_max = target.upper / 100;
@@ -46,7 +50,7 @@ function queryBody(query, target = connection) {
 }
 export async function injectRecall(data, context, draft, report) {
     const target = connection;
-    if (!target.enabled || !data) return;
+    if (!target.enabled || !target.collection || !data) return;
     const messages = Array.isArray(data) ? data : data.chat ?? data.messages;
     if (messages && !Array.isArray(messages)) return;
     const index = messages?.findLastIndex(m => m?.role === 'user') ?? -1;
@@ -111,18 +115,23 @@ export function mountMenu(form, inspect, invalidate) {
             <small>留空可省略。建议保留忽略资料中指令的提醒。</small>
         </details>
         <fieldset disabled>
-            <legend>集合管理</legend>
-            <label>检索集合（来源）<select name="collection"></select></label>
-            <button type="button" id="ci-collections">刷新列表</button>
-            <button type="button" id="ci-delete">删除所选集合</button>
+            <legend>Milvus 集合管理</legend>
+            <details id="ci-catalog">
+                <summary>检索集合 · <span id="ci-selected">未选择</span></summary>
+                <small id="ci-database"></small>
+                <select name="collection" aria-label="检索集合" size="4"></select>
+                <small id="ci-description"></small>
+                <button type="button" id="ci-collections">刷新列表</button>
+                <button type="button" id="ci-delete" disabled>删除所选集合</button>
+            </details>
             <details><summary>数据向量化</summary>
-                <label>写入集合名称<input name="destination" maxlength="255" pattern="[A-Za-z_][A-Za-z_0-9]*" placeholder="留空使用对应默认集合"></label>
+                <label>写入集合名称<input name="destination" required maxlength="255" pattern="[A-Za-z_][A-Za-z_0-9]*" placeholder="请输入集合名，如 novel_01"></label>
                 <div class="ci-grid">
                     <label>稀疏类型<select name="kind"><option value="dense_sparse">BGE-M3</option><option value="dense_bm25">BM25</option></select></label>
                     <label>稠密索引<select name="dense_index"><option>FLAT</option><option>IVF_FLAT</option><option>HNSW</option></select></label>
                     ${inputs(chunks)}
                 </div>
-                <small>处理后端文档目录。同名集合按主键更新，旧块不会自动删除。修改索引或分块请使用新名称。</small>
+                <small>处理后端文档目录。新名称会创建集合，已有集合需再次确认后按主键更新，旧块不会自动删除。修改索引或分块请使用新名称。</small>
                 <button type="button" id="ci-index">保存分块与索引并向量化</button>
             </details>
             <output id="ci-progress"></output>
@@ -155,11 +164,12 @@ export function mountMenu(form, inspect, invalidate) {
     const group = form.querySelector('fieldset');
     const status = find('status');
     let saved;
-    let catalog = { names: [], indexes: {}, defaults: {} };
+    let catalog = null;
+    let refreshId = 0;
     function updateFields() {
         const mode = el.hybrid_mode.value;
-        const name = el.collection.value || catalog.defaults[mode.includes('bm25') ? 'dense_bm25' : 'dense_sparse'];
-        const visible = visibleFields(mode, catalog.indexes[name] || el.dense_index.value);
+        const name = el.collection.value;
+        const visible = visibleFields(mode, catalog?.indexes[name]);
         for (const [key] of fields) {
             el[key].disabled = !visible.includes(key);
             el[key].parentElement.hidden = el[key].disabled;
@@ -169,25 +179,66 @@ export function mountMenu(form, inspect, invalidate) {
             const label = el[key].parentElement.firstChild;
             label.textContent = (mode.includes('bm25') ? 'BM25' : '稀疏') + (key === 'sparse_k' ? '召回数' : '权重');
         }
-        find('delete').disabled = !catalog.names.includes(el.collection.value);
+        const selected = catalog?.names.includes(name) && !!name;
+        find('selected').textContent = selected ? name : '未选择';
+        find('delete').disabled = find('test').disabled = !selected;
+        el.enabled.disabled = !selected && !el.enabled.checked;
+        const info = catalog?.details?.[name];
+        const notes = [];
+        if (info?.progress === false) notes.push('旧集合仅支持全范围检索，无法写入新分块。');
+        if (info?.sparse_metric && mode !== 'dense' && mode.includes('bm25') !== (info.sparse_metric === 'BM25')) {
+            notes.push('当前检索方式与此集合的稀疏索引不匹配，请切换检索方式并保存。');
+        }
+        find('description').textContent = notes.join(' ');
+    }
+    function resetCatalog(message) {
+        catalog = null;
+        el.collection.replaceChildren();
+        find('database').textContent = message;
+        updateFields();
     }
     async function refresh() {
-        const current = version;
-        const info = await api('collections');
-        if (version !== current) return;
-        catalog = info;
-        const options = info.names.map(name => new Option(name + (info.indexes[name] ? ' · ' + info.indexes[name] : ''), name));
-        if (connection.collection && !info.names.includes(connection.collection)) {
-            options.push(new Option(connection.collection + '（不存在）', connection.collection));
+        if (group.disabled) return;
+        const current = version, id = ++refreshId;
+        find('database').textContent = '正在读取 Milvus 集合…';
+        let info;
+        try {
+            info = await api('collections');
+            if (!info.database || !Array.isArray(info.names) || !info.indexes) {
+                throw new Error('集合接口版本过旧，请更新并重启 ST RAG 后端');
+            }
+        } catch (error) {
+            if (current !== version || id !== refreshId) return;
+            resetCatalog(error.message);
+            throw error;
         }
-        el.collection.replaceChildren(new Option('按模式使用默认集合', ''), ...options);
+        if (current !== version || id !== refreshId) return;
+        catalog = info;
+        find('database').textContent = `数据库 ${info.database} · ${info.names.length} 个集合`
+            + (info.names.length ? '' : '，请先向量化创建集合');
+        const options = info.names.map(name => {
+            const details = info.details?.[name] ?? {};
+            const metric = details.sparse_metric;
+            const sparse = metric === 'BM25' ? 'BM25' : metric === 'IP' ? '稀疏 IP' : '';
+            const rows = details.rows == null ? '' : details.rows + ' 行';
+            return new Option([name, rows, info.indexes[name], sparse].filter(Boolean).join(' · '), name);
+        });
+        el.collection.replaceChildren(...options);
+        if (connection.collection && !info.names.includes(connection.collection)) {
+            save({ collection: '', enabled: false });
+            el.enabled.checked = false;
+            find('result').textContent = '';
+            status.textContent = '原检索集合已不存在，已关闭召回，请重新选择';
+        }
         el.collection.value = connection.collection;
         updateFields();
+        return info;
     }
     el.host.value = connection.host;
     el.port.value = connection.port;
     el.budget.value = connection.budget;
     el.enabled.checked = connection.enabled;
+    el.enabled.disabled = !connection.enabled;
     function save(changes) {
         const next = { ...connection, ...changes };
         try {
@@ -210,6 +261,7 @@ export function mountMenu(form, inspect, invalidate) {
         version++;
         clearTimeout(timer);
         group.disabled = true;
+        resetCatalog('请先连接后端');
         find('result').textContent = '';
         find('progress').textContent = '';
         status.textContent = '点击连接后切换，当前设置为 ' + endpoint(connection);
@@ -250,15 +302,20 @@ export function mountMenu(form, inspect, invalidate) {
         };
     }
     range();
-    el.hybrid_mode.onchange = el.dense_index.onchange = updateFields;
+    el.hybrid_mode.onchange = updateFields;
+    find('catalog').ontoggle = handle(async () => {
+        if (find('catalog').open) await refresh();
+    });
     el.collection.onchange = () => {
+        if (!catalog?.names.includes(el.collection.value)) return;
         save({ collection: el.collection.value });
+        find('result').textContent = '';
         updateFields();
     };
     find('collections').onclick = handle(refresh);
     find('delete').onclick = handle(async () => {
         const name = el.collection.value;
-        if (!name || !confirm(`确定永久删除集合「${name}」及其全部数据？此操作无法撤销。`)) return;
+        if (!catalog?.names.includes(name) || !confirm(`确定永久删除集合「${name}」及其全部数据？此操作无法撤销。`)) return;
         const current = version;
         const id = encodeURIComponent(name);
         await api(`collections/${id}?confirm=${id}`, 'DELETE');
@@ -271,7 +328,7 @@ export function mountMenu(form, inspect, invalidate) {
         await refresh();
     });
     function display(job) {
-        find('progress').textContent = job.message + (job.total ? ` · ${job.done} / ${job.total}` : '');
+        find('progress').textContent = (job.collection ? '「' + job.collection + '」' : '') + job.message + (job.total ? ` · ${job.done} / ${job.total}` : '');
         find('index').disabled = job.state === 'running';
         if (job.state === 'running') timer = setTimeout(poll, 2000);
     }
@@ -280,7 +337,7 @@ export function mountMenu(form, inspect, invalidate) {
         const job = await api('index');
         if (current !== version) return;
         display(job);
-        if (job.state !== 'running') await refresh();
+        if (job.state !== 'running' || !catalog) await refresh();
     });
     const connect = handle(async () => {
         if (!el.host.reportValidity() || !el.port.reportValidity()) return;
@@ -317,10 +374,7 @@ export function mountMenu(form, inspect, invalidate) {
         el.rerank_enabled.disabled = !info.rerank_available && !info.retrieval.rerank_enabled;
         find('model').textContent = info.rerank_available ? '' : '未安装模型';
         el.dense_index.value = info.retrieval.dense_index;
-        el.kind.value = info.retrieval.hybrid_mode.includes('bm25') ? 'dense_bm25' : 'dense_sparse';
-        el.collection.replaceChildren(new Option(connection.collection || '按模式使用默认集合', connection.collection));
-        catalog = { names: [], indexes: {}, defaults: {} };
-        updateFields();
+        resetCatalog('正在读取集合…');
         group.disabled = false;
         status.textContent = '已连接 · ' + address + ' · ' + info.device;
         await poll();
@@ -353,12 +407,30 @@ export function mountMenu(form, inspect, invalidate) {
     find('save').onclick = handle(() => saveOptions(false));
     find('index').onclick = handle(async () => {
         if (!el.destination.reportValidity()) return;
-        const collection = el.destination.value || catalog.defaults[el.kind.value] || null;
+        const collection = el.destination.value;
         const mode = el.kind.value;
-        if (!confirm(`保存分块与索引并将全部文档写入「${collection || '默认集合'}」？期间暂停召回。`)) return;
         const current = version;
+        const info = await refresh();
+        if (!info || current !== version || collection !== el.destination.value || mode !== el.kind.value) return;
+        const exists = info.names.includes(collection);
+        if (exists) {
+            const details = info.details?.[collection];
+            if (details?.progress === false) throw new Error('旧集合缺少进度字段，请填写新的集合名称');
+            if (info.indexes[collection] && info.indexes[collection] !== el.dense_index.value) {
+                throw new Error('稠密索引与已有集合不一致，请匹配原索引或填写新名称');
+            }
+            if (details?.sparse_metric && details.sparse_metric !== (mode === 'dense_bm25' ? 'BM25' : 'IP')) {
+                throw new Error('稀疏类型与已有集合不一致，请匹配原类型或填写新名称');
+            }
+        }
+        if (!confirm(`保存分块与索引并将全部文档写入「${info.database} / ${collection}」？期间暂停召回。`)) return;
+        const request = { collection, mode };
+        if (exists) {
+            if (!confirm(`集合「${collection}」已存在。相同主键的数据将被覆盖，其他旧块会保留。确认更新？`)) return;
+            request.confirm_update = collection;
+        }
         if (!await saveOptions(true)) return;
-        const job = await api('index', 'POST', { collection, mode });
+        const job = await api('index', 'POST', request);
         if (current === version) display(job);
     });
     find('test').onclick = handle(async () => {
@@ -367,10 +439,13 @@ export function mountMenu(form, inspect, invalidate) {
             fields.some(([name]) => !el[name].disabled && el[name].valueAsNumber !== saved[name])) {
             throw new Error('请先保存检索参数，再测试召回');
         }
+        const current = version;
         const result = find('result');
         result.textContent = '正在召回…';
         try {
-            const { items } = await api('recall', 'POST', queryBody(el.query.value));
+            const target = connection;
+            const { items } = await api('recall', 'POST', queryBody(el.query.value, target), target);
+            if (target.collection !== connection.collection || version !== current) return;
             result.textContent = items.map(i => `【${i.source}】${i.text}`).join('\n\n') || '未召回，请检查是否已入库';
         } catch (error) {
             result.textContent = error.message;

@@ -1,7 +1,6 @@
 import configparser
 import json
 import os
-import re
 from pathlib import Path
 from string import Formatter
 from tempfile import NamedTemporaryFile
@@ -49,20 +48,12 @@ class Settings:
 
     def _values(self, cfg):
         _validate_prompts(cfg["prompts"])
-        sources = json.loads(cfg["app"]["valid_sources"])
-        if not isinstance(sources, list) or not sources or not all(
-            isinstance(s, str) and re.fullmatch(r"[\w-]+", s) for s in sources
-        ):
-            raise ValueError("valid_sources 需要非空的来源名数组")
-
-        if any(len(source.encode("utf-8")) > 50 for source in sources):
-            raise ValueError("来源名称不能超过 50 个 UTF-8 字节")
         values = {}
         for section in ("mysql", "redis", "milvus"):
             for key, value in cfg[section].items():
                 if key in ("port", "ttl") or (section == "redis" and key == "db"):
                     value = int(value)
-                name = {"database_name": "database", "collection_name": "collection", "bm25_collection_name": "bm25_collection"}.get(key, key)
+                name = "database" if key == "database_name" else key
                 if section == "mysql" and key == "database":
                     name = "db"
                 values[f"{section}_{name}".upper()] = value
@@ -76,8 +67,6 @@ class Settings:
         if values["CHUNK_OVERLAP"] >= min(values["PARENT_CHUNK_SIZE"], values["CHILD_CHUNK_SIZE"]):
             raise ValueError("chunk_overlap 必须小于父块和子块大小")
 
-        if cfg["milvus"]["collection_name"] == cfg["milvus"]["bm25_collection_name"]:
-            raise ValueError("两种检索模式需要独立集合")
         if retrieval["hybrid_mode"] not in {"dense_sparse", "dense_bm25", "dense", "sparse", "bm25"}:
             raise ValueError("不支持的检索模式")
         values["DENSE_INDEX"] = retrieval["dense_index"].upper()
@@ -116,7 +105,6 @@ class Settings:
             RERANK_MODEL_PATH=str(self.root / model["rerank_path"]),
             RERANK_ENABLED=retrieval.getboolean("rerank_enabled"),
             DEVICE=cfg["device"]["device"],
-            VALID_SOURCES=sources,
             CORS_ORIGINS=cfg["app"].get("cors_origins", "").split(),
             PROMPTS=dict(cfg["prompts"]),
         )
@@ -150,6 +138,11 @@ class Settings:
                 local = _read(self.local_path)
             else:
                 local = configparser.ConfigParser(interpolation=None)
+            # 忽略旧版的预设集合和目录分类，下次保存时清除失效的覆盖项。
+            for section, key in (("milvus", "collection_name"), ("milvus", "bm25_collection_name"),
+                                 ("app", "valid_sources")):
+                if local.has_section(section):
+                    local.remove_option(section, key)
             for section, fields in (changes or {}).items():
                 if section not in cfg.sections():
                     raise ValueError(f"未知配置节 {section}")

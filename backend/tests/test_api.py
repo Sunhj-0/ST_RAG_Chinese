@@ -23,6 +23,8 @@ class ApiTest(unittest.TestCase):
             self.enterContext(patch.object(module, "Config", self.config))
         self.enterContext(patch.object(main, "job", main.job.copy()))
         self.store = self.enterContext(patch.object(main, "get_vector_store")).return_value
+        self.db = self.enterContext(patch.object(main, "database_client")).return_value
+        self.db.list_collections.return_value = []
         self.client = self.enterContext(TestClient(main.app))
 
     def test_config(self):
@@ -46,12 +48,22 @@ class ApiTest(unittest.TestCase):
         search = self.store.hybrid_search_with_rerank
         self.store.collection_name = "book"
         search.return_value = [Document(page_content="片段", metadata={"source": "旧分类"})]
-        for params in ({"source": "book"}, {"collection": "book"}, {"collection": "book", "source": "book"}):
-            with patch.object(main, "get_vector_store", return_value=self.store) as load:
-                self.assertEqual(recall(query="唐三", **params).json(),
-                                 {"items": [{"text": "片段", "source": "book"}]})
-                load.assert_called_once_with("book", create=False)
-                search.assert_called_with("唐三", progress_min=0, progress_max=1)
+        for invalid in ({}, {"collection": ""}, {"source": "memory"}):
+            self.assertEqual(recall(query="唐三", **invalid).status_code, 422)
+        with patch.object(main, "get_vector_store", return_value=self.store) as load:
+            self.assertEqual(recall(query="唐三", collection="book").json(),
+                             {"items": [{"text": "片段", "source": "book"}]})
+            load.assert_called_once_with("book", create=False)
+            search.assert_called_once_with("唐三", progress_min=0, progress_max=1)
+
+    def test_update_requires_target_confirmation(self):
+        self.assertEqual(self.client.post("/api/index", json={}).status_code, 422)
+        self.db.list_collections.return_value = ["book"]
+        for data in ({"collection": "book"}, {"collection": "book", "confirm_update": "another"},
+                     {"collection": "missing", "confirm_update": "missing"}):
+            self.assertEqual(self.client.post("/api/index", json=data).status_code, 409)
+            self.assertFalse(main.operation.locked())
+        self.store.add_documents.assert_not_called()
 
     def test_ingest(self):
         folder = Path(self.config.DATA_DIR)
@@ -65,16 +77,21 @@ class ApiTest(unittest.TestCase):
                 rows[key] = {"id": key, "parent_id": doc.metadata["parent_id"]}
         self.store.add_documents.side_effect = write
         self.store.client.get.side_effect = lambda *args, **kwargs: list(rows.values())
-        for _ in range(2):
-            self.assertEqual(self.client.post("/api/index", json={}).status_code, 202)
+        data = {"collection": "book", "mode": "dense_bm25"}
+        for update in (False, True):
+            if update:
+                self.db.list_collections.return_value = ["book"]
+                data["confirm_update"] = "book"
+            self.assertEqual(self.client.post("/api/index", json=data).status_code, 202)
+            main.get_vector_store.assert_called_with("book", create=True, mode="dense_bm25", update=update)
             job = self.client.get("/api/index").json()
             self.assertEqual((job["state"], job["done"], len(rows)), ("success", 2, 2))
         with main.operation:
-            self.assertEqual(self.client.post("/api/index", json={}).status_code, 409)
-            self.assertEqual(self.client.post("/api/recall", json={"query": "测试"}).status_code, 409)
+            self.assertEqual(self.client.post("/api/index", json=data).status_code, 409)
+            self.assertEqual(self.client.post("/api/recall", json={"query": "测试", "collection": "book"}).status_code, 409)
         with patch.object(main, "logger"):
             self.store.client.get.side_effect = lambda *args, **kwargs: []
-            self.client.post("/api/index", json={})
+            self.client.post("/api/index", json=data)
             self.assertEqual(self.client.get("/api/index").json()["state"], "error")
         self.assertFalse(main.operation.locked())
 
@@ -97,11 +114,19 @@ class ApiTest(unittest.TestCase):
                              host if expected == 200 else None)
 
     def test_collection_controls(self):
-        with patch.object(main, "database_client") as client:
-            client.return_value.list_collections.return_value = ["book"]
-            client.return_value.list_indexes.return_value = ["dense_vector"]
-            client.return_value.describe_index.return_value = {"index_type": "HNSW"}
-            self.assertEqual(self.client.get("/api/collections").json()["indexes"], {"book": "HNSW"})
+        self.assertEqual(self.client.get("/api/collections").json()["names"], [])
+        self.db.list_collections.return_value = ["other", "book"]
+        self.db.get_collection_stats.side_effect = [{"row_count": 12}, RuntimeError("不可读取")]
+        self.db.describe_collection.return_value = {"fields": [{"name": "progress"}]}
+        self.db.list_indexes.return_value = ["dense_vector"]
+        self.db.describe_index.return_value = {"index_type": "HNSW"}
+        with patch.object(main, "logger"):
+            info = self.client.get("/api/collections").json()
+        self.assertEqual(info["database"], "strag")
+        self.assertEqual(info["names"], ["book", "other"])
+        self.assertEqual(info["indexes"], {"book": "HNSW"})
+        self.assertEqual(info["details"]["book"], {"rows": 12, "progress": True})
+        self.assertNotIn("defaults", info)
         with patch.object(main, "drop_collection") as drop:
             path = "/api/collections/book"
             for suffix in ("", "?confirm=other"):
