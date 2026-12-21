@@ -78,8 +78,14 @@ class Settings:
 
         if cfg["milvus"]["collection_name"] == cfg["milvus"]["bm25_collection_name"]:
             raise ValueError("两种检索模式需要独立集合")
-        if retrieval["hybrid_mode"] not in {"dense_sparse", "dense_bm25"}:
-            raise ValueError("hybrid_mode 必须是 dense_sparse 或 dense_bm25")
+        if retrieval["hybrid_mode"] not in {"dense_sparse", "dense_bm25", "dense", "sparse", "bm25"}:
+            raise ValueError("不支持的检索模式")
+        values["DENSE_INDEX"] = retrieval["dense_index"].upper()
+        if values["DENSE_INDEX"] not in {"FLAT", "IVF_FLAT", "HNSW"}:
+            raise ValueError("不支持的稠密索引")
+        values["EF"] = int(retrieval["ef"])
+        if not 1 <= values["EF"] <= 32768:
+            raise ValueError("ef 超出范围")
         for key in ("dense_k", "sparse_k", "nprobe"):
             values[key.upper()] = int(retrieval[key])
             if values[key.upper()] < 0:
@@ -111,6 +117,7 @@ class Settings:
             RERANK_ENABLED=retrieval.getboolean("rerank_enabled"),
             DEVICE=cfg["device"]["device"],
             VALID_SOURCES=sources,
+            CORS_ORIGINS=cfg["app"].get("cors_origins", "").split(),
             PROMPTS=dict(cfg["prompts"]),
         )
 

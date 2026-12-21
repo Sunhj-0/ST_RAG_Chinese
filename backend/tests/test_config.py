@@ -18,6 +18,12 @@ class SettingsTest(unittest.TestCase):
         shutil.copyfile(Path(__file__).resolve().parents[1] / "config.ini", self.default)
         self.cfg = Settings(self.root)
 
+    def test_local_cors_origins(self):
+        self.assertEqual(self.cfg.CORS_ORIGINS, [])
+        self.cfg.update({"app": {"cors_origins": "http://raspberrypi:8001 https://st.local"}})
+        self.cfg.reload()
+        self.assertEqual(self.cfg.CORS_ORIGINS, ["http://raspberrypi:8001", "https://st.local"])
+
     def test_overlay_reset_and_reload(self):
         original = self.default.read_bytes()
         self.assertFalse(self.cfg.RERANK_ENABLED)

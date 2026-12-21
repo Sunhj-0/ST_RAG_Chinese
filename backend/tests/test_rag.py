@@ -89,7 +89,7 @@ class RagTest(unittest.TestCase):
         client.create_schema = client_class.create_schema
         client.prepare_index_params = client_class.prepare_index_params
         client.hybrid_search.return_value = [[]]
-        doc = Mock(page_content="下周三", metadata={"parent_id": "1", "parent_content": "下周三去湖边"})
+        doc = Mock(page_content="下周三", metadata={"progress": 0.25, "parent_id": "1", "parent_content": "下周三去湖边"})
         self.addCleanup(vector_store._store.cache_clear)
         for mode in ("dense_sparse", "dense_bm25"):
             self.cfg.update({"retrieval": {"hybrid_mode": mode}})
@@ -113,3 +113,11 @@ class RagTest(unittest.TestCase):
             else:
                 self.assertEqual(sparse.data, ["下周三"])
                 self.assertEqual(sparse.param["metric_type"], "BM25")
+
+    def test_chunk_progress(self):
+        from rag.core import process_documents
+        pages = [vector_store.Document(page_content=text, metadata={"source": "memory", "file_path": "a.txt"})
+                 for text in ("甲乙丙丁戊己庚辛", "甲乙丙丁")]
+        with patch.object(process_documents, "load_documents_from_directory", return_value=pages):
+            docs = process_documents.process_documents(".", 6, 4, 1)
+        self.assertEqual([d.metadata["progress"] for d in docs], [0, 3/12, 5/12, 8/12])

@@ -316,7 +316,7 @@
     overscroll-behavior: contain;
     line-height: 1.5;
 }
-#ci-menu :is(button, input:not([type=checkbox]), select), #ci-back {
+#ci-menu :is(button, textarea, input:not([type=checkbox]), select), #ci-back {
     background: rgb(127 127 127 / 10%);
     color: inherit;
     font: inherit;
@@ -354,3 +354,46 @@
 #ci-menu #ci-status, #ci-menu #ci-result:not(:empty) { display: block; margin-top: 10px; }
 #ci-menu #ci-status { color: var(--ci-accent); }
 #ci-menu #ci-result { max-height: 12em; overflow-y: auto; }
+
+#ci-menu textarea { display: block; width: 100%; resize: vertical; margin: 4px 0 10px; }
+#ci-menu [hidden] { display: none !important; }
+#ci-menu #ci-delete { margin-top: 8px; color: #f08080; }
+#ci-menu .ci-track { position: relative; height: 32px; }
+#ci-menu .ci-track::before {
+    content: "";
+    position: absolute;
+    inset: 14px 9px;
+    background: linear-gradient(to right, var(--ci-border) var(--lo), var(--ci-accent) var(--lo) var(--hi), var(--ci-border) var(--hi));
+    border-radius: 4px;
+}
+#ci-menu .ci-track input[type=range] {
+    appearance: none;
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    height: 32px;
+    background: transparent;
+    pointer-events: none;
+    z-index: 1;
+}
+#ci-menu .ci-track input[type=range]::-webkit-slider-thumb {
+    appearance: none;
+    pointer-events: auto;
+    cursor: ew-resize;
+    width: 18px;
+    height: 18px;
+    background: var(--ci-accent);
+    border-radius: 50%;
+    border: 2px solid var(--ci-bg);
+}
+#ci-menu .ci-track input[type=range]::-moz-range-thumb {
+    pointer-events: auto;
+    cursor: ew-resize;
+    width: 16px;
+    height: 16px;
+    background: var(--ci-accent);
+    border-radius: 50%;
+    border: 2px solid var(--ci-bg);
+}

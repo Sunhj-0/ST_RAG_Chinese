@@ -80,21 +80,28 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
 
     parent_splitter = ChineseRecursiveTextSplitter(
         chunk_size=parent_chunk_size,
-        chunk_overlap=chunk_overlap
+        chunk_overlap=chunk_overlap, add_start_index=True
     )
     child_splitter = ChineseRecursiveTextSplitter(
         chunk_size=child_chunk_size,
-        chunk_overlap=chunk_overlap
+        chunk_overlap=chunk_overlap, add_start_index=True
     )
 
     markdown_parent_splitter = MarkdownTextSplitter(
         chunk_size=parent_chunk_size,
-        chunk_overlap=chunk_overlap
+        chunk_overlap=chunk_overlap, add_start_index=True
     )
     markdown_child_splitter = MarkdownTextSplitter(
         chunk_size=child_chunk_size,
-        chunk_overlap=chunk_overlap
+        chunk_overlap=chunk_overlap, add_start_index=True
     )
+
+    # 同一文件可能由加载器分成多页，按原始提取文本累计字符位置。
+    lengths = {}
+    for doc in documents:
+        path = doc.metadata["file_path"]
+        doc.metadata["file_offset"] = lengths.get(path, 0)
+        lengths[path] = doc.metadata["file_offset"] + len(doc.page_content)
 
     child_chunks = []
     for doc in documents:
@@ -111,12 +118,20 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
         parent_docs = parent_splitter_to_use.split_documents([doc])
         for j, parent_doc in enumerate(parent_docs):
             identity = (doc.metadata["source"], doc.metadata["file_path"], j, parent_doc.page_content)
+            if doc.metadata["file_offset"]:
+                identity += (doc.metadata["file_offset"],)
             parent_id = hashlib.sha256(repr(identity).encode()).hexdigest()
             parent_doc.metadata["parent_id"] = parent_id
             parent_doc.metadata["parent_content"] = parent_doc.page_content
 
             sub_chunks = child_splitter_to_use.split_documents([parent_doc])
             for k, sub_chunk in enumerate(sub_chunks):
+                parent_start = parent_doc.metadata["start_index"]
+                child_start = sub_chunk.metadata["start_index"]
+                if min(parent_start, child_start) < 0:
+                    raise ValueError("无法定位语块起点，请检查分块设置")
+                offset = doc.metadata["file_offset"] + parent_start + child_start
+                sub_chunk.metadata["progress"] = offset / lengths[doc.metadata["file_path"]]
                 sub_chunk.metadata["parent_id"] = parent_id
                 sub_chunk.metadata["parent_content"] = parent_doc.page_content
                 sub_chunk.metadata["id"] = f"{parent_id}_child_{k}"

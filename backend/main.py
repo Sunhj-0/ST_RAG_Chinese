@@ -3,21 +3,24 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 from base import Config, logger
-from rag.core.vector_store import document_id, get_vector_store
+from rag.core.vector_store import database_client, document_id, drop_collection, get_vector_store
 
 app = FastAPI(title="ST RAG 中文检索")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("ST_RAG_ORIGINS", "").split(),
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?",
-    allow_methods=["GET", "POST", "PUT"],
+    allow_origins=Config.CORS_ORIGINS + os.getenv("ST_RAG_ORIGINS", "").split(),
+    allow_origin_regex=(
+        r"https?://(?:localhost|127\.0\.0\.1|\[::1\]|"
+        r"192\.168\.31\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))(?::[0-9]+)?"
+    ),
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type"],
 )
 operation = Lock()
@@ -26,7 +29,9 @@ job = dict(state="idle", done=0, total=0, message="等待向量化")
 
 class Retrieval(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    hybrid_mode: Literal["dense_sparse", "dense_bm25"]
+    hybrid_mode: Literal["dense_sparse", "dense_bm25", "dense", "sparse", "bm25"]
+    dense_index: Literal["FLAT", "IVF_FLAT", "HNSW"] = "IVF_FLAT"
+    ef: int = Field(default=128, ge=1, le=32768)
     retrieval_k: int = Field(ge=1, le=100)
     candidate_m: int = Field(ge=1, le=100)
     dense_k: int = Field(ge=0, le=200)
@@ -41,10 +46,22 @@ class Retrieval(BaseModel):
     chunk_overlap: int = Field(ge=0, le=15999)
 
 
+CollectionName = Annotated[str, Field(pattern=r"^[a-zA-Z_][a-zA-Z_0-9]{0,254}$")]
+
+
+class IndexRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    collection: CollectionName | None = None
+    mode: Literal["dense_sparse", "dense_bm25"] | None = None
+
+
 class Query(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=1, max_length=4096)
     source: str | None = None
+    collection: CollectionName | None = None
+    progress_min: float = Field(default=0, ge=0, le=1)
+    progress_max: float = Field(default=1, ge=0, le=1)
 
 
 @contextmanager
@@ -68,19 +85,58 @@ def settings():
 
 
 @app.put("/api/config")
-def configure(data: Retrieval):
+def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all"):
     with exclusive():
-        if data.rerank_enabled and not Path(Config.RERANK_MODEL_PATH).is_dir():
+        index_fields = {"parent_chunk_size", "child_chunk_size", "chunk_overlap", "dense_index"}
+        changes = data.model_dump()
+        if scope != "all":
+            changes = {k: v for k, v in changes.items() if (k in index_fields) == (scope == "index")}
+        if scope != "index" and data.rerank_enabled and not Path(Config.RERANK_MODEL_PATH).is_dir():
             raise HTTPException(422, "未安装重排模型")
-        if data.child_chunk_size > data.parent_chunk_size:
+        if scope != "search" and data.child_chunk_size > data.parent_chunk_size:
             raise HTTPException(422, "子块不能大于父块")
-        if data.candidate_m > data.retrieval_k:
+        if scope != "index" and data.candidate_m > data.retrieval_k:
             raise HTTPException(422, "返回父块数不能超过召回数")
         try:
-            Config.update({"retrieval": data.model_dump()})
+            Config.update({"retrieval": changes})
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return settings()
+
+
+@app.get("/api/collections")
+def collections():
+    with exclusive():
+        try:
+            client = database_client()
+            try:
+                names = sorted(client.list_collections())
+                indexes = {}
+                for name in names:
+                    if "dense_vector" in client.list_indexes(name):
+                        indexes[name] = client.describe_index(name, "dense_vector")["index_type"]
+            finally:
+                client.close()
+            return {"names": names, "indexes": indexes, "defaults": {"dense_sparse": Config.MILVUS_COLLECTION,
+                                                  "dense_bm25": Config.MILVUS_BM25_COLLECTION}}
+        except Exception as exc:
+            logger.exception("读取集合失败")
+            raise HTTPException(503, "无法读取 Milvus 集合") from exc
+
+
+@app.delete("/api/collections/{name}")
+def delete_collection(name: CollectionName, confirm: CollectionName):
+    with exclusive():
+        if confirm != name:
+            raise HTTPException(422, "请确认要删除的集合名称")
+        try:
+            drop_collection(name)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("删除集合失败")
+            raise HTTPException(503, "删除集合失败，请检查 Milvus 日志") from exc
+        return {"deleted": name}
 
 
 @app.post("/api/recall")
@@ -88,8 +144,14 @@ def recall(data: Query):
     with exclusive():
         if data.source and data.source not in Config.VALID_SOURCES:
             raise HTTPException(422, "来源无效")
+        if data.progress_min > data.progress_max:
+            raise HTTPException(422, "进度起点不能超过终点")
         try:
-            docs = get_vector_store().hybrid_search_with_rerank(data.query, source_filter=data.source)
+            store = get_vector_store(data.collection, create=False)
+            docs = store.hybrid_search_with_rerank(data.query, source_filter=data.source,
+                                                   progress_min=data.progress_min, progress_max=data.progress_max)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
             logger.exception("召回失败")
             raise HTTPException(503, "召回失败，请检查模型和 Milvus 日志") from exc
@@ -107,14 +169,14 @@ def verify(store, documents):
             raise ValueError("部分子块未正确写入，请重新向量化")
 
 
-def ingest():
+def ingest(request):
     from rag.core.process_documents import process_documents
 
     docs = process_documents(Config.DATA_DIR, strict=True)
     if not docs:
         raise ValueError("文档目录为空")
     job.update(total=len(docs), message="正在写入")
-    store = get_vector_store()
+    store = get_vector_store(request.collection, mode=request.mode)
     for start in range(0, len(docs), 32):
         batch = docs[start:start + 32]
         store.add_documents(batch)
@@ -124,9 +186,9 @@ def ingest():
     verify(store, docs)
 
 
-def run_job():
+def run_job(request):
     try:
-        ingest()
+        ingest(request)
         job.update(state="success", message="已入库并校验")
     except Exception as exc:
         logger.exception("向量化失败")
@@ -141,13 +203,11 @@ def progress():
 
 
 @app.post("/api/index", status_code=202)
-def start(tasks: BackgroundTasks, request: dict):
-    if request:
-        raise HTTPException(422, "只允许处理配置的文档目录")
+def start(tasks: BackgroundTasks, request: IndexRequest):
     if not operation.acquire(blocking=False):
         raise HTTPException(409, "已有任务正在执行")
     job.update(state="running", done=0, total=0, message="正在读取文档")
-    tasks.add_task(run_job)
+    tasks.add_task(run_job, request)
     return progress()
 
 
