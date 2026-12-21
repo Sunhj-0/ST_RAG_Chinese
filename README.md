@@ -4,7 +4,14 @@ SillyTavern 扩展，提供上下文查看、文档向量化和中文记忆召�
 
 ## 启动后端
 
-在仓库根目录运行以下 PowerShell 命令。已有虚拟环境和运行中的 Milvus 时可直接执行最后一行。
+准备好虚拟环境、模型并启动 Milvus 后，双击以下任一脚本即可启动后端。
+
+- [start.bat](backend/start.bat) 在窗口实时显示后端输出。
+- [start_log.bat](backend/start_log.bat) 将标准输出和错误输出写入 `backend/logs/backend_时间戳.log`，每次启动生成一个新文件，窗口会显示文件路径。
+
+两种方式启动失败都会显示错误并暂停窗口。运行时按 Ctrl+C 停止服务。脚本只启动 Python 后端，应用自身的日志仍由配置文件控制。
+
+首次准备环境或手动启动时，在仓库根目录运行以下 PowerShell 命令。
 
 ```powershell
 docker compose -f backend/docker/docker-compose.yml up -d milvus
