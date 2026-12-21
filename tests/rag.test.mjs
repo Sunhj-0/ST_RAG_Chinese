@@ -96,6 +96,8 @@ test('默认关闭；启用后注入两种提示词，限制字数、去重并�
     await enabled.injectRecall({ chat }, {});
     assert.equal(chat.length, 2);
     assert.equal(chat[0].role, 'system');
+    assert.ok(chat[0].content.startsWith('下方语料在原文中有先后顺序，出现位置均已标注，数字较大说明靠后出现。\n'));
+    assert.match(chat[0].content, /目标子块在原文中出现的位置约为未知。/);
     assert.match(chat[0].content, /\n资料\n/);
     const data = { prompt: '原文', dryRun: true };
     await enabled.injectRecall(data, {}, '问题');
@@ -120,18 +122,46 @@ test('单路隐藏融合参数，按索引和模型显示高级设置', () => {
 });
 
 test('自定义提示词和集合进度用于聊天注入', async t => {
-    const settings = { enabled: true, prefix: '开始', suffix: '结束', collection: 'book', lower: 20, upper: 75 };
+    const settings = { enabled: true, prefix: '开始', suffix: '结束', collection: 'book', lower: 20, upper: 75,
+        progressIntro: '顺序说明', progressTemplate: '位置 {progress}' };
     globalThis.localStorage = { getItem: () => JSON.stringify(settings) };
     t.after(() => { delete globalThis.localStorage; });
     const rag = await import('../frontend/rag.js?custom');
     t.mock.method(globalThis, 'fetch', async (_, options) => {
         assert.deepEqual(JSON.parse(options.body), { query: '问题', collection: 'book',
             progress_min: 0.2, progress_max: 0.75 });
-        return Response.json({ items: [{ text: '段落' }] });
+        return Response.json({ items: [{ text: '段落', progress: 0.234568 }, { text: '后文', progress: 0.7 }] });
     });
     const chat = [{ role: 'user', content: '问题' }];
     await rag.injectRecall(chat, {});
-    assert.equal(chat[0].content, '开始\n段落\n结束\n');
+    assert.equal(chat[0].content, '顺序说明\n开始\n位置 0.23457\n段落\n\n位置 0.70000\n后文\n结束\n');
+});
+
+test('检索按时间取最近消息，跳过系统消息，草稿和本次输入仅加入一次', async t => {
+    const settings = { enabled: true, collection: 'book', queryMode: 'history', historyCount: 2 };
+    globalThis.localStorage = { getItem: () => JSON.stringify(settings) };
+    t.after(() => { delete globalThis.localStorage; });
+    const rag = await import('../frontend/rag.js?history');
+    const queries = [];
+    t.mock.method(globalThis, 'fetch', async (_, options) => {
+        queries.push(JSON.parse(options.body).query);
+        return Response.json({ items: [{ text: '段落', progress: 0.007 }] });
+    });
+    const chat = [{ role: 'assistant', content: '早先' }, { role: 'user', content: '前问' },
+        { role: 'system', content: '隐藏' }, { role: 'assistant', content: [{ text: '前答' }] },
+        { role: 'user', content: '当前' }];
+    await rag.injectRecall(chat, {});
+    assert.ok(chat.at(-2).content.includes('目标子块在原文中出现的位置约为0.00700。\n段落'));
+    const context = { chat: [{ is_user: true, mes: '前问' }, { is_user: false, mes: '前答' },
+        { is_system: true, is_user: false, mes: '隐藏' }] };
+    await rag.injectRecall({ prompt: '', dryRun: true }, context, '草稿');
+    await rag.injectRecall({ messages: [{ role: 'user', content: '新问题' }] }, context);
+    context.chat.push({ is_user: true, mes: '当前' });
+    await rag.injectRecall({ prompt: '' }, context);
+    await rag.injectRecall({ prompt: '', dryRun: true }, context, '当前');
+    await rag.injectRecall({ prompt: '', dryRun: true }, context, '🌺'.repeat(4096));
+    assert.deepEqual(queries, ['前问\n前答\n当前', '前问\n前答\n草稿', '前问\n前答\n新问题',
+        '前问\n前答\n当前', '前问\n前答\n当前', '🌺'.repeat(4096)]);
 });
 
 test('没有明确集合时不发起召回，也不使用旧来源或预设', async t => {
@@ -156,7 +186,12 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         constructor(text, value) { Object.assign(this, { text, value }); }
     };
     globalThis.confirm = () => answers.shift();
-    globalThis.document = { createElement: () => ({ append() {} }) };
+    globalThis.document = { createElement: () => ({
+        children: [], append(...children) { this.children.push(...children); }, setAttribute() {},
+    }) };
+    let preview;
+    t.mock.method(globalThis, 'setTimeout', fn => { preview = fn; });
+    const firstPreview = Promise.withResolvers();
     t.after(() => {
         delete globalThis.document;
         delete globalThis.localStorage;
@@ -182,6 +217,13 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         if (path === '/api/config') return Response.json(config);
         if (path === '/api/collections') return Response.json({ database: 'strag', names, indexes: {} });
         if (path === '/api/documents') return Response.json({ files: ['子目录/书.txt'] });
+        if (path === '/api/progress-preview') {
+            const body = JSON.parse(options.body);
+            if (body.progress_min === 0) return firstPreview.promise;
+            assert.equal(body.progress_min, 0.3);
+            return Response.json({ left: { text: '🌺'.repeat(101), progress: 0.302 },
+                right: { text: '末段', progress: 0.94 } });
+        }
         if (options.method === 'POST') {
             assert.equal(path, '/api/index/selected');
             assert.equal(options.headers['X-ST-RAG'], 'index');
@@ -199,6 +241,27 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     assert.deepEqual(node('collection').options.map(option => option.value), names);
     node('collection').value = 'book';
     node('collection').onchange();
+    assert.equal(node('queryMode').value, 'input');
+    assert.equal(node('historyCount').value, 4);
+    node('queryMode').value = 'history';
+    node('queryMode').onchange();
+    assert.equal(settings.queryMode, 'history');
+    const slow = preview();
+    node('lower').value = 30;
+    node('lower').oninput();
+    await preview();
+    firstPreview.resolve(Response.json({ left: null, right: null }));
+    await slow;
+    const [left, right] = node('#ci-preview').options;
+    const [heading, content, toggle] = left.children;
+    assert.equal(heading.textContent, '左端 · 30.200%');
+    assert.equal(content.textContent, '🌺'.repeat(100) + '…');
+    toggle.onclick();
+    assert.equal(content.textContent, '🌺'.repeat(101));
+    toggle.onclick();
+    assert.equal(toggle.textContent, '展开全文');
+    assert.equal(right.children.length, 2);
+    assert.equal(right.children[1].textContent, '末段');
     node('hybrid_mode').value = 'bm25';
     node('hybrid_mode').onchange();
     assert.equal(settings.collection, 'book');

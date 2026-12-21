@@ -373,6 +373,19 @@
 #ci-menu .ci-file-list input { flex: none; }
 #ci-menu .ci-file-list label:has(:checked) { background: rgb(122 162 247 / 12%); }
 #ci-menu .ci-track { position: relative; height: 32px; }
+#ci-menu #ci-preview {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+    gap: 8px;
+    margin: 6px 0;
+    color: var(--ci-muted);
+    font-size: .92em;
+    overflow-wrap: anywhere;
+}
+#ci-preview section { padding: 8px; border: 1px solid var(--ci-border); border-radius: 6px; }
+#ci-preview strong { color: var(--ci-accent); }
+#ci-preview section div { white-space: pre-wrap; margin: 4px 0; color: var(--ci-fg); }
+#ci-menu #ci-preview button { padding: 3px 8px; font-size: .92em; }
 #ci-menu .ci-track::before {
     content: "";
     position: absolute;

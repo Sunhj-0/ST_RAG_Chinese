@@ -53,9 +53,39 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(recall(query="唐三", **invalid).status_code, 422)
         with patch.object(main, "get_vector_store", return_value=self.store) as load:
             self.assertEqual(recall(query="唐三", collection="book").json(),
-                             {"items": [{"text": "片段", "source": "book"}]})
+                             {"items": [{"text": "片段", "source": "book", "progress": None}]})
             load.assert_called_once_with("book", create=False)
             search.assert_called_once_with("唐三", progress_min=0, progress_max=1)
+            search.return_value[0].metadata["progress"] = 0.007
+            self.assertEqual(recall(query="唐三", collection="book").json()["items"][0]["progress"], 0.007)
+
+    def test_progress_preview(self):
+        def preview(lo, hi):
+            return self.client.post("/api/progress-preview", json={
+                "collection": "book", "progress_min": lo, "progress_max": hi,
+            })
+
+        for lo, hi in [(-1, 1), (0, 1.1), (0.8, 0.2)]:
+            self.assertEqual(preview(lo, hi).status_code, 422)
+        schema = self.db.describe_collection.return_value = {"fields": []}
+        self.assertEqual(preview(0, 1).status_code, 422)
+        schema["fields"] = [{"name": k} for k in ("id", "progress", "text", "parent_id", "parent_content")]
+        iterator = self.db.query_iterator.return_value
+        left = {"id": "a", "progress": 0.2}
+        right = {"id": "b", "progress": 0.78}
+        iterator.next.side_effect = [[{"id": "z", "progress": 0.5}], [right, left], []]
+        self.db.get.return_value = [dict(right, text="右"), dict(left, text="左")]
+        self.assertEqual(preview(0.2, 0.8).json(), {
+            "left": {"progress": 0.2, "text": "左"}, "right": {"progress": 0.78, "text": "右"},
+        })
+        self.assertEqual(self.db.query_iterator.call_args.kwargs["filter"], "progress >= 0.2 and progress <= 0.8")
+        iterator.close.assert_called_once()
+        iterator.next.side_effect = [[left], [], []]
+        result = preview(0.2, 0.2).json()
+        self.assertEqual(result["left"], result["right"])
+        self.assertEqual(self.db.get.call_args.kwargs["ids"], ["a"])
+        self.assertEqual(preview(0.9, 1).json(), {"left": None, "right": None})
+        self.assertEqual(self.db.get.call_count, 2)
 
     def test_update_requires_target_confirmation(self):
         self.assertEqual(self.client.post("/api/index", json={}).status_code, 422)
@@ -226,11 +256,16 @@ class ApiTest(unittest.TestCase):
 
     def test_separate_settings(self):
         options = self.client.get("/api/config").json()["retrieval"]
-        changed = dict(options, hybrid_mode="dense", dense_index="HNSW", parent_chunk_size=900)
+        changed = dict(options, hybrid_mode="dense", dense_index="HNSW", parent_chunk_size=900,
+                       chunk_strategy="semantic")
         self.assertEqual(self.client.put("/api/config?scope=index", json=changed).status_code, 200)
         self.assertEqual(self.config.HYBRID_MODE, options["hybrid_mode"])
         self.assertEqual(self.config.DENSE_INDEX, "HNSW")
+        changed["chunk_strategy"] = "recursive"
         changed["parent_chunk_size"] = 1000
         self.assertEqual(self.client.put("/api/config?scope=search", json=changed).status_code, 200)
         self.assertEqual(self.config.PARENT_CHUNK_SIZE, 900)
+        self.assertEqual(self.config.CHUNK_STRATEGY, "semantic")
+        changed["chunk_strategy"] = "other"
+        self.assertEqual(self.client.put("/api/config?scope=index", json=changed).status_code, 422)
         self.assertEqual(self.config.HYBRID_MODE, "dense")

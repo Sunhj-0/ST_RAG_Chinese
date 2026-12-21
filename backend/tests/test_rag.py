@@ -32,13 +32,23 @@ class RagTest(unittest.TestCase):
         self.assertEqual([d.page_content for d in docs], ["巴蜀与唐门"] * 2)
         self.assertEqual(len({d.metadata["parent_id"] for d in docs}), 2)
 
-    def test_local_model_config(self):
+    @patch("torch.cuda.is_available")
+    def test_local_model_config(self, cuda_available):
         with patch.object(embedding_provider, "_client") as client:
+            cuda_available.return_value = False
+            self.cfg.reload()
             embedding_provider.get_embeddings()
             client.assert_called_with(str(self.cfg.root / "rag/models/bge_m3"), "cpu")
-            self.cfg.update({"device": {"device": "cuda"}})
+            self.assertEqual(self.cfg.read()["device"]["device"], "cuda")
+
+            cuda_available.return_value = True
+            self.cfg.reload()
             embedding_provider.get_embeddings()
             client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cuda")
+
+            self.cfg.update({"device": {"device": "cpu"}})
+            embedding_provider.get_embeddings()
+            client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cpu")
 
     def test_sparse_rows(self):
         matrix = csr_array([[0, 0.5, 0], [1, 0, 2]])
@@ -56,7 +66,42 @@ class RagTest(unittest.TestCase):
             self.assertEqual(result(), ["b", "c"])
             self.cfg.update({"retrieval": {"rerank_enabled": False, "candidate_m": 1}})
             self.assertEqual(result(), ["a"])
-            load.assert_called_once()
+            load.assert_called_once_with(self.cfg.RERANK_MODEL_PATH, self.cfg.DEVICE)
+
+    def test_max_child_progress_preserves_parent_order(self):
+        hits = [{"entity": {"parent_id": key, "parent_content": key, "progress": progress}}
+                for key, progress in [("a", 0.1), ("b", 0), ("a", 0.77), ("a", 0.25)]]
+        docs = vector_store._rank_parents("q", hits)
+        self.assertEqual([(d.page_content, d.metadata["progress"]) for d in docs], [("a", 0.77), ("b", 0)])
+
+    def test_semantic_boundaries_and_offsets(self):
+        from rag.core import process_documents
+        from rag.text_spliter import semantic
+
+        text = "甲。乙。丙。丁。戊。己。庚。辛。"
+        pages = [vector_store.Document(page_content=s, metadata={"file_path": "book.md"})
+                 for s in (text, "重复" * 10)]
+        self.cfg.update({"retrieval": {"chunk_strategy": "semantic"}})
+        with patch.object(process_documents, "Config", self.cfg), \
+                patch.object(process_documents, "load_documents_from_directory", return_value=pages), \
+                patch.object(semantic, "get_embeddings") as model:
+            encode = model.return_value.encode_documents
+            encode.return_value = {"dense": [[1, 0]] * 3 + [[0, 1]] * 5}
+            docs = process_documents.process_documents(".", 10, 5, 1)
+            encode.assert_called_once()
+            self.assertEqual(docs[0].metadata["parent_content"], "甲。乙。丙。")
+            original = "".join(p.page_content for p in pages)
+            for doc in docs:
+                start = round(doc.metadata["progress"] * len(original))
+                self.assertEqual(original[start:start + len(doc.page_content)], doc.page_content)
+                self.assertLessEqual(len(doc.page_content), 5)
+                self.assertLessEqual(len(doc.metadata["parent_content"]), 10)
+            self.assertEqual(docs[-1].metadata["progress"], 34 / 36)
+            self.cfg.update({"retrieval": {"chunk_strategy": "recursive"}})
+            with patch.object(process_documents, "MarkdownTextSplitter") as markdown:
+                self.assertTrue(process_documents.process_documents(".", 10, 5, 1))
+                markdown.assert_not_called()
+                encode.assert_called_once()
 
     def test_live_prompts_and_history(self):
         llm = Mock()

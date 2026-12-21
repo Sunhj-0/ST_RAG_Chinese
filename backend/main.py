@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, Json
 
 from base import Config, logger
 from index_files import available_documents, stage_files, staging_root
-from rag.core.vector_store import COLLECTION_PATTERN, database_client, document_id, drop_collection, get_vector_store
+from rag.core.vector_store import (
+    COLLECTION_PATTERN, database_client, document_id, drop_collection, get_vector_store, preview_children,
+)
 
 app = FastAPI(title="ST RAG 中文检索")
 app.add_middleware(
@@ -43,6 +45,7 @@ class Retrieval(BaseModel):
     nprobe: int = Field(ge=1, le=128)
     sparse_drop_ratio: float = Field(ge=0, lt=1)
     rerank_enabled: bool
+    chunk_strategy: Literal["auto", "recursive", "semantic"] = "auto"
     parent_chunk_size: int = Field(ge=1, le=16000)
     child_chunk_size: int = Field(ge=1, le=16000)
     chunk_overlap: int = Field(ge=0, le=15999)
@@ -71,12 +74,19 @@ def documents():
         raise HTTPException(503, "无法读取文档目录") from exc
 
 
-class Query(BaseModel):
+class ProgressRange(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    query: str = Field(min_length=1, max_length=4096)
     collection: CollectionName
     progress_min: float = Field(default=0, ge=0, le=1)
     progress_max: float = Field(default=1, ge=0, le=1)
+
+    def model_post_init(self, context):
+        if self.progress_min > self.progress_max:
+            raise ValueError("进度起点不能超过终点")
+
+
+class Query(ProgressRange):
+    query: str = Field(min_length=1, max_length=4096)
 
 
 @contextmanager
@@ -101,7 +111,7 @@ def settings():
 @app.put("/api/config")
 def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all"):
     with exclusive():
-        index_fields = {"parent_chunk_size", "child_chunk_size", "chunk_overlap", "dense_index"}
+        index_fields = {"chunk_strategy", "parent_chunk_size", "child_chunk_size", "chunk_overlap", "dense_index"}
         changes = data.model_dump()
         if scope != "all":
             changes = {k: v for k, v in changes.items() if (k in index_fields) == (scope == "index")}
@@ -160,11 +170,24 @@ def delete_collection(name: CollectionName, confirm: CollectionName):
         return {"deleted": name}
 
 
+@app.post("/api/progress-preview")
+def progress_preview(data: ProgressRange):
+    # 独立的只读连接，拖动滑条不会占用聊天召回的互斥锁。
+    if job["state"] == "running":
+        raise HTTPException(409, "入库期间暂停预览")
+    try:
+        with closing(database_client()) as client:
+            return preview_children(client, data.collection, data.progress_min, data.progress_max)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except Exception as exc:
+        logger.exception("进度预览失败")
+        raise HTTPException(503, "进度预览失败，请检查 Milvus 日志") from exc
+
+
 @app.post("/api/recall")
 def recall(data: Query):
     with exclusive():
-        if data.progress_min > data.progress_max:
-            raise HTTPException(422, "进度起点不能超过终点")
         try:
             store = get_vector_store(data.collection, create=False)
             docs = store.hybrid_search_with_rerank(data.query,
@@ -174,7 +197,8 @@ def recall(data: Query):
         except Exception as exc:
             logger.exception("召回失败")
             raise HTTPException(503, "召回失败，请检查模型和 Milvus 日志") from exc
-        return {"items": [{"text": d.page_content, "source": store.collection_name} for d in docs]}
+        return {"items": [{"text": d.page_content, "source": store.collection_name,
+                           "progress": d.metadata.get("progress")} for d in docs]}
 
 
 def verify(store, documents):

@@ -25,6 +25,16 @@ def _read(path):
     return parser
 
 
+def _resolve_device(device):
+    device = device.strip().lower()
+    if device == "cuda" or device.startswith("cuda:"):
+        import torch
+
+        if not torch.cuda.is_available():
+            return "cpu"
+    return device
+
+
 def _validate_prompts(prompts):
     for key, required in PROMPT_FIELDS.items():
         names = set()
@@ -59,6 +69,9 @@ class Settings:
                 values[f"{section}_{name}".upper()] = value
 
         retrieval = cfg["retrieval"]
+        values["CHUNK_STRATEGY"] = retrieval.get("chunk_strategy", "auto")
+        if values["CHUNK_STRATEGY"] not in {"auto", "recursive", "semantic"}:
+            raise ValueError("不支持的切块策略")
         for key in ("parent_chunk_size", "child_chunk_size", "chunk_overlap", "retrieval_k", "candidate_m"):
             number = int(retrieval[key])
             if number < (0 if key == "chunk_overlap" else 1):
@@ -104,7 +117,7 @@ class Settings:
             EMBEDDING_MODEL_PATH=str(self.root / model["embedding_path"]),
             RERANK_MODEL_PATH=str(self.root / model["rerank_path"]),
             RERANK_ENABLED=retrieval.getboolean("rerank_enabled"),
-            DEVICE=cfg["device"]["device"],
+            DEVICE=_resolve_device(cfg["device"]["device"]),
             CORS_ORIGINS=cfg["app"].get("cors_origins", "").split(),
             PROMPTS=dict(cfg["prompts"]),
         )

@@ -1,5 +1,6 @@
 import hashlib
 import re
+from contextlib import closing
 from functools import lru_cache
 
 import numpy as np
@@ -22,6 +23,34 @@ COLLECTION_PATTERN = r"^[a-zA-Z_][a-zA-Z_0-9]{0,254}$"
 def database_client():
     return MilvusClient(uri=f"http://{Config.MILVUS_HOST}:{Config.MILVUS_PORT}",
                         db_name=Config.MILVUS_DATABASE)
+
+
+def preview_children(client, collection, lower, upper):
+    fields = {f["name"] for f in client.describe_collection(collection)["fields"]}
+    if "progress" not in fields:
+        raise ValueError("旧集合缺少进度字段，无法预览")
+    if not {"id", "text", "parent_id", "parent_content"} <= fields:
+        raise ValueError("集合缺少父子块字段，无法预览")
+    client.load_collection(collection)
+    # 分批读取位置，避免普通 query 的行数上限，只为端点读取正文。
+    left = right = None
+    with closing(client.query_iterator(
+        collection_name=collection, batch_size=4096, output_fields=["id", "progress"],
+        filter=f"progress >= {lower} and progress <= {upper}", consistency_level="Strong",
+    )) as iterator:
+        while batch := iterator.next():
+            for row in batch:
+                point = (row["progress"], row["id"])
+                if left is None or point < left:
+                    left = point
+                if right is None or point > right:
+                    right = point
+    if left is None:
+        return {"left": None, "right": None}
+    rows = client.get(collection, ids=list(dict.fromkeys([left[1], right[1]])),
+                      output_fields=["id", "text", "progress"], consistency_level="Strong")
+    items = {(r["progress"], r["id"]): {"text": r["text"], "progress": r["progress"]} for r in rows}
+    return {"left": items.get(left), "right": items.get(right)}
 
 
 def drop_collection(name):
@@ -64,6 +93,10 @@ def _rank_parents(query, hits):
         key = entity["parent_id"]
         if key not in parents:
             parents[key] = Document(page_content=entity["parent_content"], metadata=dict(entity))
+        elif entity.get("progress") is not None:
+            meta = parents[key].metadata
+            if meta.get("progress") is None or entity["progress"] > meta["progress"]:
+                meta["progress"] = entity["progress"]
     docs = list(parents.values())
     limit = Config.CANDIDATE_M
     if Config.RERANK_ENABLED and len(docs) >= max(2, limit):

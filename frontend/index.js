@@ -770,7 +770,8 @@ function bindEvents() {
     for (const name of ['CHAT_COMPLETION_PROMPT_READY', 'GENERATE_AFTER_COMBINE_PROMPTS']) {
         if (!types[name]) continue;
         events.on(types[name], async (...args) => {
-            await injectRecall(args[0], SillyTavern.getContext(), document.querySelector('#send_textarea')?.value, notify);
+            await injectRecall(args[0], SillyTavern.getContext(), document.querySelector('#send_textarea')?.value,
+                notify, args[0]?.dryRun ?? (args[1] === true));
             capture(name, args);
         });
     }

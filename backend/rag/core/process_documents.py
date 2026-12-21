@@ -11,6 +11,7 @@ from rag.document_loaders import (
 from rag.text_spliter import (
     ChineseRecursiveTextSplitter, MarkdownTextSplitter
 )
+from rag.text_spliter.semantic import SemanticSplitter
 
 
 document_loaders = {
@@ -77,23 +78,9 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
     documents = load_documents_from_directory(directory_path, strict=strict, source_paths=source_paths)
     logger.info(f"加载的文档数量: {len(documents)}")
 
-    parent_splitter = ChineseRecursiveTextSplitter(
-        chunk_size=parent_chunk_size,
-        chunk_overlap=chunk_overlap, add_start_index=True
-    )
-    child_splitter = ChineseRecursiveTextSplitter(
-        chunk_size=child_chunk_size,
-        chunk_overlap=chunk_overlap, add_start_index=True
-    )
-
-    markdown_parent_splitter = MarkdownTextSplitter(
-        chunk_size=parent_chunk_size,
-        chunk_overlap=chunk_overlap, add_start_index=True
-    )
-    markdown_child_splitter = MarkdownTextSplitter(
-        chunk_size=child_chunk_size,
-        chunk_overlap=chunk_overlap, add_start_index=True
-    )
+    if not 0 <= chunk_overlap < min(parent_chunk_size, child_chunk_size):
+        raise ValueError("重叠字数必须非负且小于父块和子块大小")
+    strategy = Config.CHUNK_STRATEGY
 
     # 同一文件可能由加载器分成多页，按原始提取文本累计字符位置。
     lengths = {}
@@ -104,17 +91,17 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
 
     child_chunks = []
     for doc in documents:
-        file_extension = os.path.splitext(
-            doc.metadata.get("file_path", "")
-        )[1].lower()
-
-        is_markdown = (file_extension == ".md")
-        parent_splitter_to_use = markdown_parent_splitter if is_markdown else parent_splitter
-        child_splitter_to_use = markdown_child_splitter if is_markdown else child_splitter
-
-        logger.info(f"处理文档: {doc.metadata['file_path']}, 使用切分器: {'Markdown' if is_markdown else 'ChineseRecursive'}")
-
-        parent_docs = parent_splitter_to_use.split_documents([doc])
+        path = doc.metadata["file_path"]
+        logger.info("处理文档: %s, 切块策略: %s", path, strategy)
+        if strategy == "semantic":
+            semantic = SemanticSplitter(doc.page_content, child_chunk_size, chunk_overlap)
+            parent_docs = semantic.split(doc, parent_chunk_size)
+        else:
+            markdown = strategy == "auto" and os.path.splitext(path)[1].lower() == ".md"
+            splitter = MarkdownTextSplitter if markdown else ChineseRecursiveTextSplitter
+            options = dict(chunk_overlap=chunk_overlap, add_start_index=True)
+            parent_docs = splitter(chunk_size=parent_chunk_size, **options).split_documents([doc])
+            child_splitter = splitter(chunk_size=child_chunk_size, **options)
         for j, parent_doc in enumerate(parent_docs):
             # 保持历史主键哈希的固定前缀，避免同名更新产生重复记录。
             identity = ("memory", doc.metadata["file_path"], j, parent_doc.page_content)
@@ -124,9 +111,10 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
             parent_doc.metadata["parent_id"] = parent_id
             parent_doc.metadata["parent_content"] = parent_doc.page_content
 
-            sub_chunks = child_splitter_to_use.split_documents([parent_doc])
+            parent_start = parent_doc.metadata["start_index"]
+            sub_chunks = (semantic.split(parent_doc, child_chunk_size, parent_start)
+                          if strategy == "semantic" else child_splitter.split_documents([parent_doc]))
             for k, sub_chunk in enumerate(sub_chunks):
-                parent_start = parent_doc.metadata["start_index"]
                 child_start = sub_chunk.metadata["start_index"]
                 if min(parent_start, child_start) < 0:
                     raise ValueError("无法定位语块起点，请检查分块设置")
