@@ -1,3 +1,4 @@
+import json
 import shutil
 import tempfile
 import unittest
@@ -65,6 +66,69 @@ class ApiTest(unittest.TestCase):
             self.assertFalse(main.operation.locked())
         self.store.add_documents.assert_not_called()
 
+    def selected(self, documents=(), uploads=(), **options):
+        # 与浏览器 FormData 一样，只有后端文档时也使用 multipart。
+        payload = json.dumps({"collection": "book", "documents": documents, **options})
+        return self.client.post("/api/index/selected", headers={"X-ST-RAG": "index"},
+                                files=[("options", (None, payload)), *uploads])
+
+    def test_mixed_selection_isolated_and_stable(self):
+        folder = Path(self.config.DATA_DIR)
+        (folder / "子目录").mkdir(parents=True)
+        original = folder / "子目录/文档.TXT"
+        original.write_text("后端原件", encoding="utf8")
+        (folder / "文档.TXT").write_text("未选中", encoding="utf8")
+        (folder / "跳过.bin").touch()
+        self.assertEqual(self.client.get("/api/documents").json()["files"], ["文档.TXT", "子目录/文档.TXT"])
+        temporary = main.staging_root(self.config)
+        other = temporary / "unrelated"
+        other.mkdir(parents=True)
+        ids = []
+
+        def write(batch):
+            self.assertEqual([d.page_content for d in batch], ["后端原件", "资料库", "本机甲", "本机乙"])
+            self.assertEqual(batch[0].metadata["file_path"], str(original))
+            self.assertEqual(len(list(temporary.glob("*/*"))), 4)
+            ids.append([d.metadata["parent_id"] for d in batch])
+            self.store.client.get.return_value = [
+                {"id": main.document_id(d), "parent_id": d.metadata["parent_id"]} for d in batch]
+
+        self.store.add_documents.side_effect = write
+        uploads = [("files", ("文档.TXT", "本机甲")), ("files", ("文档.TXT", "本机乙")),
+                   ("attachments", ("文档.TXT", "资料库"))]
+        for options in [{}, {"confirm_update": "book"}]:
+            self.assertEqual(self.selected(["子目录/文档.TXT"], uploads, **options).status_code, 202)
+            self.assertEqual(self.client.get("/api/index").json()["state"], "success")
+            self.assertEqual(list(temporary.iterdir()), [other])
+            self.assertEqual(original.read_text(encoding="utf8"), "后端原件")
+            self.db.list_collections.return_value = ["book"]
+        self.assertEqual(len(set(ids[0])), 4)
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(self.selected(["文档.TXT"]).status_code, 409)
+        self.assertFalse(main.operation.locked())
+
+    def test_invalid_selection_and_cleanup(self):
+        folder = Path(self.config.DATA_DIR)
+        folder.mkdir(parents=True)
+        original = folder / "a.txt"
+        original.write_text("保留", encoding="utf8")
+        temporary = main.staging_root(self.config)
+        for paths in [[], ["a.txt", "a.txt"], ["../a.txt"], [str(original)], ["a.txt", "missing.txt"]]:
+            self.assertEqual(self.selected(paths).status_code, 422)
+        for field, name in [("files", "../a.txt"), ("files", "a.exe"), ("attachments", "a.pdf")]:
+            self.assertEqual(self.selected(["a.txt"], [(field, (name, b"text"))]).status_code, 422)
+        self.store.add_documents.assert_not_called()
+        self.assertFalse(main.operation.locked())
+        self.assertEqual(list(temporary.iterdir()), [])
+        with patch.object(main, "logger"), patch.object(process_documents, "logger"):
+            for data in [b"", b"new"]:
+                self.store.add_documents.side_effect = RuntimeError("写入失败")
+                self.assertEqual(self.selected(["a.txt"], [("files", ("b.txt", data))]).status_code, 202)
+                self.assertEqual(self.client.get("/api/index").json()["state"], "error")
+                self.assertFalse(main.operation.locked())
+                self.assertEqual(list(temporary.iterdir()), [])
+                self.assertEqual(original.read_text(encoding="utf8"), "保留")
+
     def test_ingest(self):
         folder = Path(self.config.DATA_DIR)
         folder.mkdir(parents=True)
@@ -96,6 +160,17 @@ class ApiTest(unittest.TestCase):
         self.assertFalse(main.operation.locked())
 
     def test_cors(self):
+        preflight = self.client.options("/api/index/selected", headers={
+            "Origin": "http://localhost:8000", "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "x-st-rag",
+        })
+        self.assertEqual(preflight.status_code, 200)
+        self.assertIn("x-st-rag", preflight.headers["access-control-allow-headers"].lower())
+        # 普通跨站表单没有自定义请求头，不能启动入库。
+        response = self.client.post("/api/index/selected", data={"options": '{"collection":"book"}'},
+                                    files={"files": ("a.txt", "sample")})
+        self.assertEqual(response.status_code, 422)
+        self.db.list_collections.assert_not_called()
         for host, expected in [
             ("http://localhost:8000", 200),
             ("http://192.168.31.1", 200),

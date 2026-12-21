@@ -25,7 +25,7 @@ document_loaders = {
     ".png": OCRIMGLoader,
 }
 
-def load_documents_from_directory(directory_path, *, strict=False):
+def load_documents_from_directory(directory_path, *, strict=False, source_paths=None):
     documents = []
 
     def fail(error):
@@ -36,6 +36,8 @@ def load_documents_from_directory(directory_path, *, strict=False):
         folders.sort()
         for file in files:
             file_path = os.path.join(root, file)
+            # 暂存文件使用内部编号，分块和主键仍使用稳定的原始路径。
+            source = source_paths[file] if source_paths is not None else file_path
             file_extension = os.path.splitext(file_path)[1].lower()
             if file_extension in document_loaders:
                 try:
@@ -53,25 +55,26 @@ def load_documents_from_directory(directory_path, *, strict=False):
                         raise ValueError("文件没有可提取的文本")
                     for doc in loaded_docs:
                         doc.metadata.pop("source", None)
-                        doc.metadata["file_path"] = file_path
+                        doc.metadata["file_path"] = source
                         doc.metadata["timestamp"] = datetime.now().isoformat()
                     documents.extend(loaded_docs)
                     logger.info(f"成功加载文件: {file_path}")
                 except Exception as e:
                     logger.error(f"加载文件 {file_path} 失败: {str(e)}")
                     if strict:
-                        raise ValueError(f"加载失败：{file}") from e
+                        raise ValueError(f"加载失败：{os.path.basename(source)}") from e
             else:
                 if strict:
                     raise ValueError(f"不支持的文件：{file}")
                 logger.warning(f"不支持的文件类型: {file_path}")
     return documents
 
-def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=None, chunk_overlap=None, *, strict=False) -> list[Document]:
+def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=None, chunk_overlap=None,
+                      *, strict=False, source_paths=None) -> list[Document]:
     parent_chunk_size = parent_chunk_size if parent_chunk_size is not None else Config.PARENT_CHUNK_SIZE
     child_chunk_size = child_chunk_size if child_chunk_size is not None else Config.CHILD_CHUNK_SIZE
     chunk_overlap = chunk_overlap if chunk_overlap is not None else Config.CHUNK_OVERLAP
-    documents = load_documents_from_directory(directory_path, strict=strict)
+    documents = load_documents_from_directory(directory_path, strict=strict, source_paths=source_paths)
     logger.info(f"加载的文档数量: {len(documents)}")
 
     parent_splitter = ChineseRecursiveTextSplitter(

@@ -52,8 +52,11 @@ class OCRPDFLoader(BaseLoader):
 
     def pdf2text(self):
         ocr = get_ocr()
-        # 打开pdf文件
-        doc = fitz.open(self.file_path)
+        # Windows 下必须先关闭 PDF，解析中途失败时也要允许删除暂存文件。
+        with fitz.open(self.file_path) as doc:
+            return self._extract(doc, ocr)
+
+    def _extract(self, doc, ocr):
         ## 获取页数
         resp = ""
         b_unit = tqdm(total=doc.page_count, desc="OCRPDFLoader context page index: 0")

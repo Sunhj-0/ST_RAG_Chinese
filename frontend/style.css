@@ -363,6 +363,15 @@
 #ci-menu #ci-catalog option:checked { background: var(--ci-accent); color: var(--ci-bg); }
 #ci-menu #ci-description:not(:empty) { display: block; margin-bottom: 8px; }
 #ci-menu #ci-delete { margin-top: 8px; color: #f08080; }
+#ci-menu #ci-inputs { margin: 0; border: 0; }
+#ci-menu .ci-files { margin: 0 0 8px; border-bottom: 0; }
+#ci-menu .ci-files summary { font-weight: 500; }
+#ci-menu .ci-files summary span { color: var(--ci-muted); font-size: .9em; }
+#ci-menu .ci-files button { font-size: .9em; padding: 5px 8px; }
+#ci-menu .ci-file-list { max-height: 12em; overflow-y: auto; overflow-wrap: anywhere; margin-top: 6px; }
+#ci-menu .ci-file-list label { display: flex; align-items: baseline; gap: 8px; padding: 5px; cursor: pointer; }
+#ci-menu .ci-file-list input { flex: none; }
+#ci-menu .ci-file-list label:has(:checked) { background: rgb(122 162 247 / 12%); }
 #ci-menu .ci-track { position: relative; height: 32px; }
 #ci-menu .ci-track::before {
     content: "";

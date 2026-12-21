@@ -1,6 +1,73 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { endpoint, visibleFields } from '../frontend/rag.js';
+import { bankEntries, indexForm, mountFilePicker } from '../frontend/index-files.js';
+
+test('本机可分批添加和取消勾选，重连后忽略旧后端返回的列表', async t => {
+    const nodes = new Map();
+    const element = () => ({
+        children: [],
+        append(...items) { this.children.push(...items); },
+        replaceChildren() { this.children = []; },
+    });
+    const find = key => {
+        if (!nodes.has(key)) nodes.set(key, element());
+        return nodes.get(key);
+    };
+    globalThis.document = { createElement: element };
+    t.after(() => { delete globalThis.document; });
+    const pending = Promise.withResolvers();
+    const picker = mountFilePicker(find, () => pending.promise);
+    const reading = find('documents-reload').onclick();
+    for (const name of ['a.txt', 'b.PDF']) {
+        find('picker').files = [new File(['file'], name)];
+        find('picker').onchange();
+    }
+    const first = find('local-list').children[0].children[0];
+    first.checked = false;
+    first.onchange();
+    assert.deepEqual(picker.selection().selected.local.map(row => row.file.name), ['b.PDF']);
+    find('picker').files = [new File(['file'], 'invalid.exe')];
+    find('picker').onchange();
+    assert.match(find('progress').textContent, /不支持/);
+    picker.reset();
+    pending.resolve({ files: ['a.txt'] });
+    await reading;
+    find('documents-all').onclick();
+    assert.throws(() => picker.selection(), /至少选择/);
+});
+
+test('混选资料库、后端子目录、本机文件，按资料库实际文本格式上传', async t => {
+    const entries = {
+        global: [{ name: '全局.pdf', url: '/user/files/1_1.txt' }],
+        character: [{ name: '角色', url: '/files/2_2.txt' }],
+        chat: [{ name: '聊天', url: '/files/3_3.txt' }],
+    };
+    const bank = bankEntries({
+        getDataBankAttachmentsForSource: (source, all) => source === 'character' && !all ? [] : entries[source],
+    });
+    assert.deepEqual(bank.map(item => item.label), ['全局 · 全局.pdf', '当前角色（已停用） · 角色', '当前聊天 · 聊天']);
+    globalThis.location = { origin: 'https://tavern.example' };
+    t.after(() => { delete globalThis.location; });
+    const fetch = t.mock.method(globalThis, 'fetch', async path => {
+        assert.equal(path, '/user/files/1_1.txt');
+        return new Response('已提取文本');
+    });
+    const selection = {
+        documents: [{ label: '目录/a.txt' }], local: [{ file: new File(['内容'], '本机.txt') }], bank: [bank[0]],
+    };
+    const body = await indexForm({ collection: 'book' }, selection, () => bank);
+    assert.deepEqual(JSON.parse(body.get('options')), { collection: 'book', documents: ['目录/a.txt'] });
+    assert.equal(body.get('files').name, '本机.txt');
+    assert.equal(body.get('attachments').name, '1_1.txt');
+    assert.equal(await body.get('attachments').text(), '已提取文本');
+    await assert.rejects(indexForm({}, selection, () => []), /会话已变化/);
+    for (const url of ['https://other.example/files/a.txt', '/api/config', '/files/../secret.txt']) {
+        bank[0].url = url;
+        await assert.rejects(indexForm({}, selection, () => bank), /地址无效/);
+    }
+    assert.equal(fetch.mock.callCount(), 1);
+});
 
 test('校验后端地址和端口', () => {
     assert.equal(endpoint({ host: 'localhost', port: 8001 }), 'http://localhost:8001');
@@ -89,7 +156,9 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         constructor(text, value) { Object.assign(this, { text, value }); }
     };
     globalThis.confirm = () => answers.shift();
+    globalThis.document = { createElement: () => ({ append() {} }) };
     t.after(() => {
+        delete globalThis.document;
         delete globalThis.localStorage;
         delete globalThis.Option;
         delete globalThis.confirm;
@@ -100,6 +169,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         value: '', style: {}, parentElement: { firstChild: {}, style: { setProperty() {} } },
         get valueAsNumber() { return Number(this.value); },
         reportValidity() { return true; },
+        append() {},
         replaceChildren(...options) { this.options = options; this.value = ''; },
     };
     const form = {
@@ -111,7 +181,12 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         const path = new URL(url).pathname;
         if (path === '/api/config') return Response.json(config);
         if (path === '/api/collections') return Response.json({ database: 'strag', names, indexes: {} });
-        if (options.method === 'POST') requests.push(JSON.parse(options.body));
+        if (path === '/api/documents') return Response.json({ files: ['子目录/书.txt'] });
+        if (options.method === 'POST') {
+            assert.equal(path, '/api/index/selected');
+            assert.equal(options.headers['X-ST-RAG'], 'index');
+            requests.push(JSON.parse(options.body.get('options')));
+        }
         return Response.json({ state: 'idle', message: '' });
     });
     await mountMenu(form, () => {}, () => {})();
@@ -129,11 +204,19 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     assert.equal(settings.collection, 'book');
     node('destination').value = 'book2';
     node('kind').value = 'dense_sparse';
+    await node('#ci-index').onclick();
+    assert.match(node('#ci-progress').textContent, /至少选择/);
+    await node('#ci-documents-reload').onclick();
+    node('#ci-documents-all').onclick();
+    assert.match(node('#ci-documents-count').textContent, /1 \/ 1/);
     answers.push(true, false);
     await node('#ci-index').onclick();
     assert.equal(requests.length, 0);
     answers.push(true, true);
     await node('#ci-index').onclick();
-    assert.deepEqual(requests, [{ collection: 'book2', mode: 'dense_sparse', confirm_update: 'book2' }]);
+    assert.deepEqual(requests, [{ collection: 'book2', mode: 'dense_sparse', confirm_update: 'book2',
+        documents: ['子目录/书.txt'] }]);
     assert.equal(settings.collection, 'book');
+    node('host').oninput();
+    assert.equal(node('#ci-documents-count').textContent, '未选择');
 });

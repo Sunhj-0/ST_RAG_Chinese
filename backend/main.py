@@ -1,15 +1,17 @@
 """本地 SillyTavern RAG 服务。使用单个 Uvicorn worker。"""
 import os
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, Json
 
 from base import Config, logger
+from index_files import available_documents, stage_files, staging_root
 from rag.core.vector_store import COLLECTION_PATTERN, database_client, document_id, drop_collection, get_vector_store
 
 app = FastAPI(title="ST RAG 中文检索")
@@ -21,7 +23,7 @@ app.add_middleware(
         r"192\.168\.31\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))(?::[0-9]+)?"
     ),
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-ST-RAG"],
 )
 operation = Lock()
 job = dict(state="idle", done=0, total=0, message="等待向量化")
@@ -54,6 +56,19 @@ class IndexRequest(BaseModel):
     collection: CollectionName
     mode: Literal["dense_sparse", "dense_bm25"] = "dense_sparse"
     confirm_update: CollectionName | None = None
+
+
+class SelectedIndexRequest(IndexRequest):
+    documents: list[str] = Field(default_factory=list)
+
+
+@app.get("/api/documents")
+def documents():
+    try:
+        return {"files": list(available_documents(Config))}
+    except OSError as exc:
+        logger.exception("读取文档目录失败")
+        raise HTTPException(503, "无法读取文档目录") from exc
 
 
 class Query(BaseModel):
@@ -173,10 +188,10 @@ def verify(store, documents):
             raise ValueError("部分子块未正确写入，请重新向量化")
 
 
-def ingest(request):
+def ingest(request, directory, source_paths):
     from rag.core.process_documents import process_documents
 
-    docs = process_documents(Config.DATA_DIR, strict=True)
+    docs = process_documents(directory, strict=True, source_paths=source_paths)
     if not docs:
         raise ValueError("文档目录为空")
     job.update(total=len(docs), message="正在写入")
@@ -192,9 +207,10 @@ def ingest(request):
         verify(store, docs)
 
 
-def run_job(request):
+def run_job(request, directory, source_paths, resources):
     try:
-        ingest(request)
+        with resources:
+            ingest(request, directory, source_paths)
         job.update(state="success", message="已入库并校验")
     except Exception as exc:
         logger.exception("向量化失败")
@@ -210,6 +226,18 @@ def progress():
 
 @app.post("/api/index", status_code=202)
 def start(tasks: BackgroundTasks, request: IndexRequest):
+    return schedule(tasks, request)
+
+
+@app.post("/api/index/selected", status_code=202)
+def start_selected(tasks: BackgroundTasks, options: Annotated[Json[SelectedIndexRequest], Form()],
+                   x_st_rag: Annotated[Literal["index"], Header()],
+                   files: Annotated[list[UploadFile], File()] = [],
+                   attachments: Annotated[list[UploadFile], File()] = []):
+    return schedule(tasks, options, files, attachments)
+
+
+def schedule(tasks, request, files=(), attachments=()):
     if not operation.acquire(blocking=False):
         raise HTTPException(409, "已有任务正在执行")
     try:
@@ -219,16 +247,24 @@ def start(tasks: BackgroundTasks, request: IndexRequest):
             raise HTTPException(409, "集合已存在，请再次确认按主键更新")
         if not exists and request.confirm_update is not None:
             raise HTTPException(409, "待更新集合已不存在，请刷新后重新确认")
-        job.update(state="running", done=0, total=0, collection=request.collection, message="正在读取文档")
-        tasks.add_task(run_job, request)
+        directory, sources = Config.DATA_DIR, None
+        with ExitStack() as resources:
+            if isinstance(request, SelectedIndexRequest):
+                root = staging_root(Config)
+                root.mkdir(parents=True, exist_ok=True)
+                directory = resources.enter_context(TemporaryDirectory(dir=root))
+                sources = stage_files(Config, Path(directory), request.documents, files, attachments)
+            job.update(state="running", done=0, total=0, collection=request.collection, message="正在读取文档")
+            # 响应结束后上传流可能已关闭，后台任务只接收副本并负责清理。
+            tasks.add_task(run_job, request, directory, sources, resources.pop_all())
         return progress()
     except HTTPException:
         operation.release()
         raise
     except Exception as exc:
         operation.release()
-        logger.exception("检查写入集合失败")
-        raise HTTPException(503, "无法检查 Milvus 集合") from exc
+        logger.exception("准备向量化任务失败")
+        raise HTTPException(503, "无法检查集合或暂存文件，请检查后端日志") from exc
 
 
 if __name__ == "__main__":
