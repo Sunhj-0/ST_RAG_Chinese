@@ -26,12 +26,15 @@ def main():
                 writer = VectorStore(collection_name=name, mode="dense_" + kind, index=index)
                 writer.add_documents(docs)
                 client.flush(name, timeout=60)
+                rows = client.query(name, filter="", output_fields=["source"], limit=4, consistency_level="Strong")
+                assert [row["source"] for row in rows] == [name] * 4
                 for mode in ("dense", kind, "dense_" + kind):
                     reader = VectorStore(collection_name=name, mode=mode, create=False)
                     assert reader.index == index
-                    hits = reader.hybrid_search_with_rerank("湖边", source_filter="memory",
+                    hits = reader.hybrid_search_with_rerank("湖边",
                                                             progress_min=0.5, progress_max=0.5)
                     assert [hit.metadata["parent_id"] for hit in hits] == ["2"], (mode, hits)
+                    assert hits[0].metadata["source"] == name
                     print(index, mode, "OK")
             finally:
                 if client.has_collection(name):

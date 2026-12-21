@@ -19,7 +19,7 @@ def main():
         store.client.flush(name, timeout=60)
         count = store.client.query(name, filter="", output_fields=["count(*)"],
                                    consistency_level="Strong")[0]["count(*)"]
-        results = store.hybrid_search_with_rerank(query, source_filter=sample[0].metadata["source"])
+        results = store.hybrid_search_with_rerank(query)
         if not results or results[0].metadata["parent_id"] != sample[0].metadata["parent_id"]:
             raise AssertionError(f"{mode} 首条结果未命中原文")
         print(f"{name} 共 {count} 条，返回 {len(results)} 个父块，首条命中原文")

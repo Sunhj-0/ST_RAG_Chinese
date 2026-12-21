@@ -58,7 +58,7 @@ class IndexRequest(BaseModel):
 class Query(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=1, max_length=4096)
-    source: str | None = None
+    source: CollectionName | None = None  # collection 的兼容别名
     collection: CollectionName | None = None
     progress_min: float = Field(default=0, ge=0, le=1)
     progress_max: float = Field(default=1, ge=0, le=1)
@@ -78,7 +78,6 @@ def exclusive():
 def settings():
     return {
         "retrieval": {key: getattr(Config, key.upper()) for key in Retrieval.model_fields},
-        "sources": Config.VALID_SOURCES,
         "device": Config.DEVICE,
         "rerank_available": Path(Config.RERANK_MODEL_PATH).is_dir(),
     }
@@ -142,20 +141,20 @@ def delete_collection(name: CollectionName, confirm: CollectionName):
 @app.post("/api/recall")
 def recall(data: Query):
     with exclusive():
-        if data.source and data.source not in Config.VALID_SOURCES:
-            raise HTTPException(422, "来源无效")
+        if data.source and data.collection and data.source != data.collection:
+            raise HTTPException(422, "来源与检索集合必须是同一集合名")
         if data.progress_min > data.progress_max:
             raise HTTPException(422, "进度起点不能超过终点")
         try:
-            store = get_vector_store(data.collection, create=False)
-            docs = store.hybrid_search_with_rerank(data.query, source_filter=data.source,
+            store = get_vector_store(data.collection or data.source, create=False)
+            docs = store.hybrid_search_with_rerank(data.query,
                                                    progress_min=data.progress_min, progress_max=data.progress_max)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
             logger.exception("召回失败")
             raise HTTPException(503, "召回失败，请检查模型和 Milvus 日志") from exc
-        return {"items": [{"text": d.page_content, "source": d.metadata["source"]} for d in docs]}
+        return {"items": [{"text": d.page_content, "source": store.collection_name} for d in docs]}
 
 
 def verify(store, documents):

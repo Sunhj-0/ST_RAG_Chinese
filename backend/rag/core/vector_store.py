@@ -1,5 +1,4 @@
 import hashlib
-import json
 from functools import lru_cache
 
 import numpy as np
@@ -11,7 +10,7 @@ from rag.core.embedding_provider import get_embeddings, sparse_rows
 
 
 def document_id(doc):
-    key = f"{doc.metadata.get('source', 'unknown')}\0{doc.page_content}"
+    key = f"{doc.metadata.get('id_namespace', 'memory')}\0{doc.page_content}"
     return doc.metadata.get("duplicate_id") or hashlib.sha256(key.encode()).hexdigest()
 
 
@@ -115,7 +114,7 @@ class VectorStore:
         schema = self.client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=100)
         schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
-        for name, size in (("parent_id", 100), ("parent_content", 65535), ("source", 50), ("timestamp", 50)):
+        for name, size in (("parent_id", 100), ("parent_content", 65535), ("source", 255), ("timestamp", 50)):
             schema.add_field(name, DataType.VARCHAR, max_length=size)
         schema.add_field("progress", DataType.DOUBLE)
         params = {"IVF_FLAT": {"nlist": 128}, "HNSW": {"M": 16, "efConstruction": 200}, "FLAT": {}}
@@ -144,7 +143,6 @@ class VectorStore:
             rows = []
             for doc, vector in zip(batch, vectors['dense'], strict=True):
                 meta = doc.metadata
-                source = meta.get("source", "unknown")
                 rows.append({
                     "id": document_id(doc),
                     "progress": meta["progress"],
@@ -152,7 +150,7 @@ class VectorStore:
                     "dense_vector": np.asarray(vector, dtype=np.float32),
                     "parent_id": meta["parent_id"],
                     "parent_content": meta["parent_content"],
-                    "source": source,
+                    "source": self.collection_name,
                     "timestamp": meta.get("timestamp", "unknown"),
                 })
             if not self.bm25:
@@ -161,17 +159,15 @@ class VectorStore:
             self.client.upsert(collection_name=self.collection_name, data=rows)
         logger.info("已写入 %d 个文档块", len(documents))
 
-    def hybrid_search_with_rerank(self, query, k=None, source_filter=None, progress_min=0, progress_max=1):
+    def hybrid_search_with_rerank(self, query, k=None, *, progress_min=0, progress_max=1):
         k = Config.RETRIEVAL_K if k is None else k
         filters = []
-        if source_filter:
-            filters.append(f"source == {json.dumps(source_filter, ensure_ascii=False)}")
         if progress_min != 0 or progress_max != 1:
             if not self.has_progress:
                 raise ValueError("旧集合不支持进度筛选，请重新入库")
             filters.extend([f"progress >= {progress_min}", f"progress <= {progress_max}"])
         expr = " and ".join(filters)
-        fields = ["parent_id", "parent_content", "source", "timestamp"]
+        fields = ["parent_id", "parent_content", "timestamp"]
         if self.has_progress:
             fields.append("progress")
         vectors = None if self.mode == "bm25" else self.embedding_function.encode_queries([query])
@@ -199,4 +195,7 @@ class VectorStore:
                 ranker=WeightedRanker(Config.DENSE_WEIGHT, Config.SPARSE_WEIGHT),
                 limit=k, output_fields=fields,
             )
-        return _rank_parents(query, results[0])
+        docs = _rank_parents(query, results[0])
+        for doc in docs:
+            doc.metadata["source"] = self.collection_name
+        return docs

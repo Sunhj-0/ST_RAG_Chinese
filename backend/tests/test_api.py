@@ -27,7 +27,7 @@ class ApiTest(unittest.TestCase):
 
     def test_config(self):
         config = self.client.get("/api/config").json()
-        self.assertEqual(set(config), {"retrieval", "sources", "device", "rerank_available"})
+        self.assertEqual(set(config), {"retrieval", "device", "rerank_available"})
         options = dict(config["retrieval"], retrieval_k=8, dense_weight=0.4, nprobe=12)
         self.assertEqual(self.client.put("/api/config", json=options).status_code, 200)
         self.assertEqual(Settings(self.config.root).RETRIEVAL_K, 8)
@@ -42,12 +42,16 @@ class ApiTest(unittest.TestCase):
             return self.client.post("/api/recall", json=data)
 
         self.assertEqual(recall(query="  ").status_code, 422)
-        self.assertEqual(recall(query="唐三", source="other").status_code, 422)
+        self.assertEqual(recall(query="唐三", source="other", collection="book").status_code, 422)
         search = self.store.hybrid_search_with_rerank
-        search.return_value = [Document(page_content="片段", metadata={"source": "memory"})]
-        self.assertEqual(recall(query="唐三", source="memory").json(),
-                         {"items": [{"text": "片段", "source": "memory"}]})
-        search.assert_called_once_with("唐三", source_filter="memory", progress_min=0, progress_max=1)
+        self.store.collection_name = "book"
+        search.return_value = [Document(page_content="片段", metadata={"source": "旧分类"})]
+        for params in ({"source": "book"}, {"collection": "book"}, {"collection": "book", "source": "book"}):
+            with patch.object(main, "get_vector_store", return_value=self.store) as load:
+                self.assertEqual(recall(query="唐三", **params).json(),
+                                 {"items": [{"text": "片段", "source": "book"}]})
+                load.assert_called_once_with("book", create=False)
+                search.assert_called_with("唐三", progress_min=0, progress_max=1)
 
     def test_ingest(self):
         folder = Path(self.config.DATA_DIR)
@@ -118,7 +122,7 @@ class ApiTest(unittest.TestCase):
         response = self.client.post("/api/recall", json=dict(data, progress_min=0.2, progress_max=0.8))
         self.assertEqual(response.status_code, 200)
         self.store.hybrid_search_with_rerank.assert_called_once_with(
-            "问题", source_filter=None, progress_min=0.2, progress_max=0.8)
+            "问题", progress_min=0.2, progress_max=0.8)
 
     def test_separate_settings(self):
         options = self.client.get("/api/config").json()["retrieval"]

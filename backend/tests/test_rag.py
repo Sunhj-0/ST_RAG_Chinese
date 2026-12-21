@@ -99,12 +99,14 @@ class RagTest(unittest.TestCase):
             self.assertEqual(bool(schema.functions), mode == "dense_bm25")
             store.add_documents([doc])
             row = client.upsert.call_args.kwargs["data"][0]
+            self.assertEqual(row["source"], store.collection_name)
             self.assertEqual("sparse_vector" in row, mode == "dense_sparse")
             self.cfg.update({"retrieval": {"dense_weight": 0.3, "sparse_weight": 0.9,
                                            "dense_k": 8, "sparse_k": 6, "nprobe": 4}})
-            store.hybrid_search_with_rerank("下周三", source_filter="memory")
+            store.hybrid_search_with_rerank("下周三")
             args = client.hybrid_search.call_args.kwargs
             dense, sparse = args["reqs"]
+            self.assertEqual((dense.expr, sparse.expr), ("", ""))
             self.assertEqual((dense.limit, sparse.limit), (8, 6))
             self.assertEqual(dense.param["params"]["nprobe"], 4)
             self.assertEqual(args["ranker"].dict()["params"]["weights"], [0.3, 0.9])

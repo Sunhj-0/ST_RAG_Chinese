@@ -19,7 +19,7 @@ test('默认关闭；启用后注入两种提示词，限制字数、去重并�
     const enabled = await import('../frontend/rag.js?enabled');
     const fetch = t.mock.method(globalThis, 'fetch', async (url, options) => {
         assert.equal(url, 'http://192.168.31.61:18001/api/recall');
-        assert.deepEqual(JSON.parse(options.body), { query: '问题', source: 'memory' });
+        assert.deepEqual(JSON.parse(options.body), { query: '问题' });
         return Response.json({ items: [{ text: '资料多余' }] });
     });
     const chat = [{ role: 'user', content: '问题' }];
@@ -58,7 +58,7 @@ test('自定义提示词和集合进度用于聊天注入', async t => {
     t.after(() => { delete globalThis.localStorage; });
     const rag = await import('../frontend/rag.js?custom');
     t.mock.method(globalThis, 'fetch', async (_, options) => {
-        assert.deepEqual(JSON.parse(options.body), { query: '问题', source: null, collection: 'book',
+        assert.deepEqual(JSON.parse(options.body), { query: '问题', collection: 'book',
             progress_min: 0.2, progress_max: 0.75 });
         return Response.json({ items: [{ text: '段落' }] });
     });

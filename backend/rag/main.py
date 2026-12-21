@@ -8,7 +8,7 @@ if not __package__:
 from base import Config, logger
 
 
-def main(query_mode=True, data_path=None):
+def main(query_mode=True, data_path=None, collection=None):
     if not query_mode:
         from rag.core.process_documents import process_documents
         from rag.core.vector_store import get_vector_store
@@ -19,7 +19,7 @@ def main(query_mode=True, data_path=None):
             return
         documents = process_documents(str(directory))
         if documents:
-            get_vector_store().add_documents(documents)
+            get_vector_store(collection).add_documents(documents)
         logger.info("入库完成，共 %d 个文档块", len(documents))
         return
 
@@ -33,19 +33,17 @@ def main(query_mode=True, data_path=None):
             return
         if not query:
             continue
-        source = input(f"选择来源 {Config.VALID_SOURCES}，回车查询全部：").strip()
-        if source and source not in Config.VALID_SOURCES:
-            print("来源无效，请重新输入。")
-            continue
-        print(system.generate_answer(query, source_filter=source or None))
+        name = collection or input("检索集合名称（回车使用默认集合）：").strip()
+        print(system.generate_answer(query, collection=name or None))
 
 
 def cmd_run():
     parser = argparse.ArgumentParser(description="ST RAG 聊天记忆查询和文档入库")
     parser.add_argument("--data", action="store_true", help="将文档写入向量库")
     parser.add_argument("--dir", help="指定入库文档目录，默认使用配置中的 data_dir")
+    parser.add_argument("--collection", help="写入或检索的 Milvus 集合名称")
     args = parser.parse_args()
-    main(query_mode=not args.data, data_path=args.dir)
+    main(query_mode=not args.data, data_path=args.dir, collection=args.collection)
 
 
 if __name__ == "__main__":
