@@ -1,6 +1,8 @@
 """本地 SillyTavern RAG 服务。使用单个 Uvicorn worker。"""
 import os
+import re
 from contextlib import ExitStack, closing, contextmanager
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -8,6 +10,7 @@ from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, Json
 
 from base import Config, logger
@@ -16,17 +19,66 @@ from rag.core.vector_store import (
     COLLECTION_PATTERN, database_client, document_id, drop_collection, get_vector_store, preview_children,
 )
 
+
+class ClientIPMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            client = scope.get("client")
+            try:
+                address = ip_address(client[0]) if client else None
+            except ValueError:
+                address = None
+            if address is None or not (address.is_loopback or any(address in net for net in Config.ALLOWED_CLIENTS)):
+                response = JSONResponse({"detail": "客户端 IP 未获授权"}, status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class OriginMiddleware(CORSMiddleware):
+    def __init__(self, app):
+        origins = []
+        self.networks = [ip_network("127.0.0.1"), ip_network("::1")]
+        for entry in Config.CORS_ORIGINS + os.getenv("ST_RAG_ORIGINS", "").split():
+            if "://" in entry:
+                origins.append(entry)
+            else:
+                try:
+                    self.networks.append(ip_network(entry))
+                except ValueError as exc:
+                    raise ValueError(f"无效的跨域白名单配置：{entry}") from exc
+        super().__init__(
+            app,
+            allow_origins=origins,
+            allow_methods=["GET", "POST", "PUT", "DELETE"],
+            allow_headers=["Content-Type", "X-ST-RAG"],
+        )
+
+    def is_allowed_origin(self, origin: str) -> bool:
+        if super().is_allowed_origin(origin):
+            return True
+        # 网段只匹配来源中的 IP 字面量，不解析域名。
+        match = re.fullmatch(r"https?://(localhost|[0-9.]+|\[[0-9a-fA-F:.]+\])(?::([0-9]{1,5}))?", origin)
+        if not match:
+            return False
+        host, port = match.groups()
+        if port and int(port) > 65535:
+            return False
+        if host == "localhost":
+            return True
+        try:
+            address = IPv6Address(host[1:-1]) if host.startswith("[") else IPv4Address(host)
+        except ValueError:
+            return False
+        return any(address in network for network in self.networks)
+
+
 app = FastAPI(title="ST RAG 中文检索")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=Config.CORS_ORIGINS + os.getenv("ST_RAG_ORIGINS", "").split(),
-    allow_origin_regex=(
-        r"https?://(?:localhost|127\.0\.0\.1|\[::1\]|"
-        r"192\.168\.31\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))(?::[0-9]+)?"
-    ),
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type", "X-ST-RAG"],
-)
+app.add_middleware(OriginMiddleware)
+app.add_middleware(ClientIPMiddleware)
 operation = Lock()
 job = dict(state="idle", done=0, total=0, message="等待向量化")
 
@@ -294,4 +346,6 @@ def schedule(tasks, request, files=(), attachments=()):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=os.getenv("ST_RAG_HOST", "127.0.0.1"), port=int(os.getenv("ST_RAG_PORT", "8001")))
+    # 按实际 TCP 对端执行 IP 白名单，忽略请求中的转发地址。
+    uvicorn.run(app, host=os.getenv("ST_RAG_HOST", Config.LISTEN_HOST),
+                port=int(os.getenv("ST_RAG_PORT", "8001")), proxy_headers=False)

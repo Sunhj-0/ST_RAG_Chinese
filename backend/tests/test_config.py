@@ -19,6 +19,8 @@ class SettingsTest(unittest.TestCase):
         self.cfg = Settings(self.root)
 
     def test_local_cors_origins(self):
+        self.assertEqual(self.cfg.LISTEN_HOST, "127.0.0.1")
+        self.assertEqual(self.cfg.ALLOWED_CLIENTS, ())
         self.assertEqual(self.cfg.CORS_ORIGINS, [])
         self.cfg.update({"app": {"cors_origins": "http://raspberrypi:8001 https://st.local"}})
         self.cfg.reload()

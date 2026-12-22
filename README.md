@@ -32,10 +32,21 @@ uv pip install --python .venv/Scripts/python.exe --index-url https://download.py
 - 需要 Python 3.11+、Milvus 和本地 BGE-M3 模型。首次使用请在 Milvus 创建 `strag` 数据库，将模型和稀疏权重放在 `backend/rag/models/bge_m3`。仅在向量化时按指定名称创建集合。基础设置见 `backend/config.ini`，本地覆盖文件为 `backend/data/config.ini`。
 - 默认服务地址为 [http://127.0.0.1:8001](http://127.0.0.1:8001/docs)。可在启动前设置环境变量 `ST_RAG_HOST`、`ST_RAG_PORT`。单进程运行，任务进度和互斥锁保存在进程内。
 - BGE-M3 和重排模型默认优先使用 CUDA。当前 Python 环境中的 PyTorch 检测不到可用的 CUDA 设备时，后端自动使用 CPU。可在 `backend/data/config.ini` 的 `[device]` 节设置 `device = cpu` 强制使用 CPU。`GET /api/config` 返回实际使用的设备。
-- 默认允许 localhost、127.0.0.1、[::1] 和 192.168.31.0/24 网段 IP 上任意端口的 HTTP(S) 网页跨域访问。其他可信 SillyTavern 来源可通过 `ST_RAG_ORIGINS` 指定，多个完整来源以空格分隔。局域网部署时，在启动前执行 `$env:ST_RAG_HOST = '0.0.0.0'`。跨域白名单仅限制浏览器读取响应，服务没有身份认证，请勿直接对公网开放。
+- 默认仅接受本机回环连接，允许来自 `localhost`、`127.0.0.1` 和 `[::1]` 任意端口的 HTTP(S) 网页跨域访问。服务没有身份认证，请仅向可信设备开放。
 - 在 SillyTavern 的 `public/scripts/extensions/third-party/ST_RAG_Chinese/` 下放置 **manifest.json 和 frontend 目录**，刷新页面。后端、文档和密钥应留在静态目录外。
 
-通过主机名打开 SillyTavern 时，浏览器发送的是地址栏中的来源，IP 白名单不会匹配主机名。可在 `backend/data/config.ini` 的 `[app]` 节设置 `cors_origins = http://raspberrypi:8001`，多个来源用空格分隔，重启后端生效。
+如需允许 `192.168.31.0/24` 网段访问，在 `backend/data/config.ini` 中配置以下内容并重启后端。
+
+```ini
+[app]
+listen_host = 0.0.0.0
+allowed_clients = 192.168.31.0/24
+cors_origins = http://raspberrypi:8001 192.168.31.0/24
+```
+
+- `listen_host` 指定监听地址。`0.0.0.0` 监听所有 IPv4 接口，环境变量 `ST_RAG_HOST` 优先。
+- `allowed_clients` 允许额外的直连客户端 IP 或 CIDR 网段，多个条目用空格分隔。通过 `main.py` 启动时忽略转发头，使用反向代理时需在代理端限制客户端访问。
+- `cors_origins` 限制浏览器跨域来源，可用环境变量 `ST_RAG_ORIGINS` 追加。单个 IP 和 CIDR 网段允许 HTTP(S) 任意端口。通过主机名打开 SillyTavern 时，请填写地址栏中的完整来源，包含协议和非默认端口，省略路径。
 
 ## 使用菜单
 

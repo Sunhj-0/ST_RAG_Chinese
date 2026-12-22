@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -26,7 +27,26 @@ class ApiTest(unittest.TestCase):
         self.store = self.enterContext(patch.object(main, "get_vector_store")).return_value
         self.db = self.enterContext(patch.object(main, "database_client")).return_value
         self.db.list_collections.return_value = []
-        self.client = self.enterContext(TestClient(main.app))
+        self.client = self.enterContext(TestClient(main.app, client=("127.0.0.1", 50000)))
+
+    def test_client_ip_allowlist(self):
+        def check(address, expected):
+            with self.subTest(address=address), TestClient(main.app, client=(address, 50001)) as client:
+                response = client.get("/api/config", headers={"X-Forwarded-For": "127.0.0.1"})
+                self.assertEqual(response.status_code, expected)
+                preflight = client.options("/api/config", headers={
+                    "Origin": "http://localhost", "Access-Control-Request-Method": "PUT",
+                })
+                self.assertEqual(preflight.status_code, expected)
+
+        check("::1", 200)
+        check("192.168.31.61", 403)
+        self.config.update({"app": {"allowed_clients": "192.168.31.0/24 10.0.0.7"}})
+        check("127.0.0.1", 200)
+        check("192.168.31.61", 200)
+        check("192.168.32.1", 403)
+        check("10.0.0.7", 200)
+        check("10.0.0.8", 403)
 
     def test_config(self):
         config = self.client.get("/api/config").json()
@@ -201,22 +221,44 @@ class ApiTest(unittest.TestCase):
                                     files={"files": ("a.txt", "sample")})
         self.assertEqual(response.status_code, 422)
         self.db.list_collections.assert_not_called()
-        for host, expected in [
-            ("http://localhost:8000", 200),
-            ("http://192.168.31.1", 200),
-            ("http://192.168.31.53:8000", 200),
-            ("https://192.168.31.254:8443", 200),
-            ("http://192.168.31.256", 400),
-            ("http://192.168.32.53:8000", 400),
-            ("http://192.168.31.53.example.org", 400),
-            ("https://example.org", 400),
-        ]:
-            result = self.client.options("/api/config", headers={
-                "Origin": host, "Access-Control-Request-Method": "PUT",
-            })
-            self.assertEqual(result.status_code, expected)
-            self.assertEqual(result.headers.get("access-control-allow-origin"),
-                             host if expected == 200 else None)
+
+    def check_origins(self, allowed, denied, env=""):
+        # 为每组配置重新构造中间件，避免读取开发机的本地白名单。
+        with patch.dict(os.environ, ST_RAG_ORIGINS=env), patch.object(main.app, "middleware_stack", None):
+            for origin in allowed + denied:
+                with self.subTest(origin=origin):
+                    result = self.client.options("/api/config", headers={
+                        "Origin": origin, "Access-Control-Request-Method": "PUT",
+                    })
+                    self.assertEqual(result.status_code, 200 if origin in allowed else 400)
+                    response = self.client.get("/api/config", headers={"Origin": origin})
+                    for reply in (result, response):
+                        self.assertEqual(reply.headers.get("access-control-allow-origin"),
+                                         origin if origin in allowed else None)
+
+    def test_cors_defaults(self):
+        self.check_origins(
+            allowed=["http://localhost:8000", "https://127.0.0.1", "http://[::1]:8080"],
+            denied=["http://192.168.31.53:8000", "https://example.org", "http://localhost.example.org"],
+        )
+
+    def test_cors_configured_origins(self):
+        self.config.update({"app": {"cors_origins": "http://raspberrypi:8001 192.168.31.0/24"}})
+        self.check_origins(
+            allowed=["http://localhost", "http://raspberrypi:8001", "http://192.168.31.0",
+                     "http://192.168.31.53:8000", "https://192.168.31.255:8443",
+                     "https://st.local", "http://10.0.0.7:9000", "https://[fd00::1]"],
+            denied=["http://raspberrypi:8000", "http://192.168.31.256", "http://192.168.32.53:8000",
+                    "http://192.168.31.53.example.org", "http://192.168.31.53@evil.org",
+                    "http://[192.168.31.53]", "http://192.168.31.53:65536",
+                    "ftp://192.168.31.53", "http://10.0.0.8", "https://[fd01::1]"],
+            env="https://st.local 10.0.0.7 fd00::/64",
+        )
+
+    def test_cors_invalid_network(self):
+        with patch.dict(os.environ, ST_RAG_ORIGINS="192.168.31.0/33"):
+            with self.assertRaisesRegex(ValueError, "无效的跨域白名单配置"):
+                main.OriginMiddleware(main.app)
 
     def test_collection_controls(self):
         self.assertEqual(self.client.get("/api/collections").json()["names"], [])

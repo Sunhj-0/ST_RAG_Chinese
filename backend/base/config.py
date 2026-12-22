@@ -1,6 +1,7 @@
 import configparser
 import json
 import os
+from ipaddress import ip_network
 from pathlib import Path
 from string import Formatter
 from tempfile import NamedTemporaryFile
@@ -118,6 +119,8 @@ class Settings:
             RERANK_MODEL_PATH=str(self.root / model["rerank_path"]),
             RERANK_ENABLED=retrieval.getboolean("rerank_enabled"),
             DEVICE=_resolve_device(cfg["device"]["device"]),
+            LISTEN_HOST=cfg["app"].get("listen_host", "127.0.0.1"),
+            ALLOWED_CLIENTS=tuple(ip_network(entry) for entry in cfg["app"].get("allowed_clients", "").split()),
             CORS_ORIGINS=cfg["app"].get("cors_origins", "").split(),
             PROMPTS=dict(cfg["prompts"]),
         )
