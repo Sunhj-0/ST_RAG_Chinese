@@ -10,29 +10,31 @@ from base import Config, logger
 
 def main(query_mode=True, data_path=None, collection=None):
     if not query_mode:
-        from rag.core.process_documents import process_documents
-        from rag.core.vector_store import database_client, get_vector_store
+        from rag.core.ingestion import ingest
+        from rag.core.vector_store import (
+            collection_names,
+            database_client,
+            validate_embedding_mode,
+        )
 
         directory = Path(data_path or Config.DATA_DIR).expanduser().resolve()
         if not directory.is_dir():
             logger.warning("文档目录不存在：%s", directory)
             return
+        validate_embedding_mode(Config.HYBRID_MODE, create=True)
         client = database_client()
         try:
-            exists = collection in client.list_collections()
+            exists = collection in collection_names(client)
         finally:
             client.close()
-        if exists and input(f"将按主键更新已有集合 {collection}，请再次输入集合名确认：").strip() != collection:
+        if (
+            exists
+            and input(f"将按主键更新已有集合 {collection}，请再次输入集合名确认：").strip() != collection
+        ):
             print("已取消写入")
             return
-        documents = process_documents(str(directory))
-        if documents:
-            store = get_vector_store(collection, create=True, update=exists)
-            try:
-                store.add_documents(documents)
-            finally:
-                store.client.close()
-        logger.info("入库完成，共 %d 个文档块", len(documents))
+        count = ingest(collection, str(directory), mode=Config.HYBRID_MODE, update=exists, strict=False)
+        logger.info("入库完成，共 %d 个文档块", count)
         return
 
     from rag.core.rag_system import RAGSystem

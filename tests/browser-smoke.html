@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ST RAG browser smoke</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="frontend/style.css">
+<body>
+<script type="module">
+const { port, name } = Object.fromEntries(new URLSearchParams(location.search));
+const handlers = {};
+const chat = [{ is_user: true, mes: '湖边' }];
+window.SillyTavern = { getContext: () => ({
+    chat, eventTypes: { APP_READY: 'ready', CHAT_COMPLETION_PROMPT_READY: 'chat' },
+    eventSource: { on(type, callback) { handlers[type] = callback; } },
+}) };
+const node = id => document.getElementById('ci-' + id);
+async function wait(test, label) {
+    for (let n = 0; n < 300; n++) {
+        if (test()) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw Error([label, node('status')?.textContent, node('progress')?.textContent,
+        node('model-result')?.textContent].join(' / '));
+}
+async function run() {
+    localStorage.setItem('st-rag.connection.v1', JSON.stringify({ port: Number(port) }));
+    await import('./frontend/index.js');
+    handlers.ready();
+    node('fab').click();
+    await wait(() => !node('model-settings').hidden, '连接后端');
+    const el = node('menu').elements;
+    node('model-settings').open = true;
+    node('aliyun').click();
+    el.model_secret.value = 'synthetic-key';
+    await node('save-models').onclick();
+    if (el.model_secret.value || JSON.stringify(localStorage).includes('synthetic-key')) throw Error('密钥残留');
+    if (el.kind.value !== 'dense_bm25' || el.rerank_enabled.disabled) throw Error('预设未生效');
+    window.confirm = () => true;
+    const files = new DataTransfer();
+    files.items.add(new File(['湖边散步'], 'a.txt'));
+    files.items.add(new File(['# 山顶日出'], 'b.md'));
+    node('picker').files = files.files;
+    node('picker').onchange();
+    el.destination.value = name;
+    await node('index').onclick();
+    await wait(() => [...el.collection.options].some(o => o.value === name), '写入集合');
+    if (!node('progress').textContent.includes('已入库并校验')) throw Error(node('progress').textContent);
+    el.collection.value = name;
+    el.collection.onchange();
+    el.rerank_enabled.checked = true;
+    await node('save').onclick();
+    el.query.value = '湖边';
+    await node('test').onclick();
+    if (!node('result').textContent.split('【')[1]?.includes('山顶')) throw Error('重排失败');
+    el.enabled.checked = true;
+    await el.enabled.onchange();
+    const payload = { chat: [{ role: 'user', content: '湖边' }] };
+    await handlers.chat(payload);
+    if (payload.chat[0].role !== 'system' || !payload.chat[0].content.includes('山顶')) throw Error('注入失败');
+    await node('remove-key').onclick();
+    if (!node('remove-key').disabled) throw Error('清除失败');
+}
+run().then(() => 'ok', error => error.message + ' ' + error.stack)
+    .then(body => fetch('/result', { method: 'POST', body }));
+</script>

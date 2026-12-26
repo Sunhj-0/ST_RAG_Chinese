@@ -1,5 +1,7 @@
+from pymilvus.exceptions import MilvusException
+
 from base import Config, logger
-from rag.core.llm_provider import get_llm
+from rag.core.llm_provider import LLM_ERRORS, get_llm, message_text
 from rag.core.prompts import RAGPrompts
 from rag.core.strategy_selector import StrategySelector
 from rag.core.vector_store import get_vector_store
@@ -21,7 +23,7 @@ class RAGSystem:
             k = Config.RETRIEVAL_K
             if strategy in templates:
                 prompt = templates[strategy]().format(query=query)
-                result = get_llm().invoke(prompt).content.strip()
+                result = message_text(get_llm().invoke(prompt).content).strip()
                 if strategy == "子查询检索":
                     queries = [q.strip() for q in result.splitlines() if q.strip()]
                     k = max(1, k // 2)
@@ -34,8 +36,8 @@ class RAGSystem:
                 docs = store.hybrid_search_with_rerank(text, k=k)
                 for doc in docs:
                     unique.setdefault(doc.page_content, doc)
-            return list(unique.values())[:Config.CANDIDATE_M]
-        except Exception:
+            return list(unique.values())[: Config.CANDIDATE_M]
+        except (*LLM_ERRORS, MilvusException):
             logger.exception("记忆检索失败")
             return []
 
@@ -50,24 +52,20 @@ class RAGSystem:
         context = self._context(query, collection)
         prompt = RAGPrompts.rag_prompt().format(context=context, question=query)
         try:
-            return get_llm().invoke(prompt).content.strip()
-        except Exception:
+            return message_text(get_llm().invoke(prompt).content).strip()
+        except LLM_ERRORS:
             logger.exception("生成回答失败")
             return "生成回答失败，请稍后重试。"
 
     def generate_answer_withhistory(self, query, collection, history=None):
         recent = history[-5:] if isinstance(history, list) else []
         turn = RAGPrompts.history_turn_prompt()
-        dialogue = "\n".join(
-            turn.format(question=h["question"], answer=h["answer"]) for h in recent
-        )
+        dialogue = "\n".join(turn.format(question=h["question"], answer=h["answer"]) for h in recent)
         context = self._context(query, collection, recent)
-        prompt = RAGPrompts.rag_prompt_withhistory().format(
-            context=context, question=query, history=dialogue
-        )
+        prompt = RAGPrompts.rag_prompt_withhistory().format(context=context, question=query, history=dialogue)
         try:
             for chunk in get_llm().stream(prompt):
-                yield chunk.content
-        except Exception:
+                yield message_text(chunk.content)
+        except LLM_ERRORS:
             logger.exception("流式回答失败")
             yield "生成回答失败，请稍后重试。"

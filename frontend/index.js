@@ -12,7 +12,7 @@
  *        - Chat Completion : CHAT_COMPLETION_PROMPT_READY / GENERATE_AFTER_DATA
  *        - Text Completion : GENERATE_AFTER_COMBINE_PROMPTS / GENERATE_AFTER_DATA
  *   2. 打开面板时调用 Generate('normal', {}, true) 做一次“干跑”(dryRun)：
- *      只组装 prompt、不真正请求模型，因此拿到的就是“下一次”会发送的内容。
+ *      不发起聊天补全，开启数据召回后可能调用向量与重排模型。
  *   3. 如果当前版本没有提供可用的干跑事件，则退回显示最近一次真实生成的上下文。
  *
  * 依赖：SillyTavern 的全局对象 `SillyTavern.getContext()`，不依赖任何 npm 包。
@@ -23,7 +23,7 @@ import { mountMenu, injectRecall } from './rag.js';
 
 let activeEntries = [];
 const EXTENSION_NAME = 'context-inspector';
-const REFRESH_TIMEOUT_MS = 20000;
+const REFRESH_TIMEOUT_MS = 90000; // 包含召回接口最长 75 秒的等待时间。
 const AUTO_REFRESH_MAX_AGE_MS = 15000;
 
 /** @type {object|null} SillyTavern 上下文对象 */
@@ -212,7 +212,7 @@ function getSnapshot() {
 
 /**
  * 触发一次 dry run，让 SillyTavern 组装出“下次发送”的上下文。
- * dryRun 为 Generate 的第三个参数：只组装 prompt，不真正请求模型。
+ * dryRun 为 Generate 的第三个参数，仅跳过聊天补全。
  */
 async function refresh() {
     if (state.busy || !ctx) {
@@ -286,7 +286,7 @@ function injectUi() {
             </header>
             <form id="ci-menu"></form>
             <div id="ci-toolbar">
-                <button id="ci-refresh" type="button" title="重新组装一次上下文（不发送）">
+                <button id="ci-refresh" type="button" title="重新组装上下文，启用召回后可能调用模型 API">
                     <i class="fa-solid fa-rotate"></i> <span>重新抓取</span>
                 </button>
                 <button id="ci-copy" type="button" title="复制全部内容">
@@ -770,8 +770,11 @@ function bindEvents() {
     for (const name of ['CHAT_COMPLETION_PROMPT_READY', 'GENERATE_AFTER_COMBINE_PROMPTS']) {
         if (!types[name]) continue;
         events.on(types[name], async (...args) => {
+            // SillyTavern 也会为提示词管理器自动干跑，避免后台计数时发送草稿或产生 API 费用。
+            const dryRun = args[0]?.dryRun ?? (args[1] === true);
+            if (dryRun && !state.busy) return;
             await injectRecall(args[0], SillyTavern.getContext(), document.querySelector('#send_textarea')?.value,
-                notify, args[0]?.dryRun ?? (args[1] === true));
+                notify, dryRun);
             capture(name, args);
         });
     }

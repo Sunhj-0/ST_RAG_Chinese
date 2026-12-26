@@ -1,11 +1,10 @@
 import re
-from typing import List, Optional, Any
+from typing import Any
+
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
-def _split_text_with_regex_from_end(
-        text: str, separator: str, keep_separator: bool
-) -> List[str]:
+def _split_text_with_regex_from_end(text: str, separator: str, keep_separator: bool) -> list[str]:
     # Now that we have the separator, split the text
     if separator:
         if keep_separator:
@@ -24,11 +23,11 @@ def _split_text_with_regex_from_end(
 
 class ChineseRecursiveTextSplitter(RecursiveCharacterTextSplitter):
     def __init__(
-            self,
-            separators: Optional[List[str]] = None,
-            keep_separator: bool = True,
-            is_separator_regex: bool = True,
-            **kwargs: Any,
+        self,
+        separators: list[str] | None = None,
+        keep_separator: bool = True,
+        is_separator_regex: bool = True,
+        **kwargs: Any,
     ) -> None:
         """Create a new TextSplitter."""
         super().__init__(keep_separator=keep_separator, **kwargs)
@@ -36,14 +35,14 @@ class ChineseRecursiveTextSplitter(RecursiveCharacterTextSplitter):
             "\n\n",
             "\n",
             "。|！|？",
-            "\.\s|\!\s|\?\s",
-            "；|;\s",
+            r"\.\s|\!\s|\?\s",
+            r"；|;\s",
             r"，|,\s",
-            ""
+            "",
         ]
         self._is_separator_regex = is_separator_regex
 
-    def _split_text(self, text: str, separators: List[str]) -> List[str]:
+    def _split_text(self, text: str, separators: list[str]) -> list[str]:
         """Split incoming text and return chunks."""
         final_chunks = []
         # Get appropriate separator to use
@@ -56,11 +55,11 @@ class ChineseRecursiveTextSplitter(RecursiveCharacterTextSplitter):
                 break
             if re.search(_separator, text):
                 separator = _s
-                new_separators = separators[i + 1:]
+                new_separators = separators[i + 1 :]
                 break
 
         _separator = separator if self._is_separator_regex else re.escape(separator)
-        splits = _split_text_with_regex_from_end(text, _separator, self._keep_separator)
+        splits = _split_text_with_regex_from_end(text, _separator, bool(self._keep_separator))
 
         # Now go merging things, recursively splitting longer texts.
         _good_splits = []
@@ -81,4 +80,4 @@ class ChineseRecursiveTextSplitter(RecursiveCharacterTextSplitter):
         if _good_splits:
             merged_text = self._merge_splits(_good_splits, _separator)
             final_chunks.extend(merged_text)
-        return [chunk.strip() for chunk in final_chunks if chunk.strip()!=""]
+        return [chunk.strip() for chunk in final_chunks if chunk.strip() != ""]

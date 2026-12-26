@@ -1,20 +1,4 @@
 services:
-  # milvus:
-  #   image: milvusdb/milvus:v2.6.6
-  #   command: ["milvus", "run", "standalone"]
-  #   security_opt:
-  #     - seccomp:unconfined
-  #   environment:
-  #     # DEPLOY_MODE: "STANDALONE"
-  #     ETCD_USE_EMBED: "true"
-  #     ETCD_DATA_DIR: "/var/lib/milvus/etcd"
-  #     COMMON_STORAGETYPE: "local"
-  #   volumes:
-  #     - ./volumes/milvus:/var/lib/milvus
-  #   ports:
-  #     - "19530:19530"
-  #     - "9091:9091"
-  #   restart: unless-stopped
   milvus:
     image: milvusdb/milvus
     command: ["milvus", "run", "standalone"]
@@ -30,8 +14,8 @@ services:
     volumes:
       - ./volumes/milvus:/var/lib/milvus
     ports:
-      - "19530:19530"
-      - "9091:9091"
+      - "127.0.0.1:19530:19530"
+      - "127.0.0.1:9091:9091"
     restart: unless-stopped
 
   attu:
@@ -43,37 +27,8 @@ services:
       # ATTU_AUTH_MODE 为 none 时不要求登录。
       ATTU_AUTH_MODE: "none"
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       # Attu v3 把界面配置和已保存的 Milvus 连接存在 /data/attu.db，
       # 不挂卷的话每次重建容器都会丢失
       - ./volumes/attu:/data
-
-  # redis:
-  #   image: redis
-  #   restart: always
-  #   ports:
-  #     - "6379:6379"
-  #   volumes:
-  #     - ./volumes/redis:/data
-  #   command: redis-server --appendonly yes --requirepass 123456
-
-  # mysql:
-  #   image: mysql:8.0.40
-  #   restart: always
-  #   environment:
-  #     MYSQL_ROOT_PASSWORD: 123456
-  #     MYSQL_DATABASE: st_rag
-  #     MYSQL_USER: st_rag
-  #     MYSQL_PASSWORD: 123456
-  #     TZ: Asia/Shanghai
-  #   ports:
-  #     - "3306:3306"
-  #   volumes:
-  #     - ./volumes/mysql/data:/var/lib/mysql
-  #     - ./volumes/mysql/conf:/etc/mysql/conf.d
-  #     - ./volumes/mysql/init:/docker-entrypoint-initdb.d
-  #   command:
-  #     - --character-set-server=utf8mb4
-  #     - --collation-server=utf8mb4_unicode_ci
-  #     - --default-time-zone=+08:00

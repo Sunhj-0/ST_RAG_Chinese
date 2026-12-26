@@ -1,11 +1,12 @@
 import re
+from pathlib import Path
+
 import torch
-from typing import List
-from transformers import AutoTokenizer, AutoModelForTokenClassification
 from langchain_text_splitters import CharacterTextSplitter
+from transformers import AutoModelForTokenClassification, AutoTokenizer
 
 # 本地模型路径
-model_path = '../models/nlp_bert_document-segmentation_chinese-base'
+model_path = Path(__file__).resolve().parents[1] / "models/nlp_bert_document-segmentation_chinese-base"
 
 
 class AliTextSplitter(CharacterTextSplitter):
@@ -22,20 +23,19 @@ class AliTextSplitter(CharacterTextSplitter):
         self.model.to(self.device)
         self.model.eval()  # 设置为评估模式
 
-    def _split_sentences(self, text: str) -> List[str]:
+    def _split_sentences(self, text: str) -> list[str]:
         """将文本分割成句子"""
         # 使用标点符号作为分割标志
-        sentence_delimiters = ['。', '！', '？', '；', '：', '…']
+        sentence_delimiters = ["。", "！", "？", "；", "：", "…"]
 
         # 构建正则表达式模式
-        pattern = '([' + ''.join(re.escape(d) for d in sentence_delimiters) + '])'
+        pattern = "([" + "".join(re.escape(d) for d in sentence_delimiters) + "])"
 
         # 分割文本
         parts = re.split(pattern, text)
 
         # 重组句子
         sentences = []
-        current_sentence = ""
         for i in range(0, len(parts), 2):
             if i + 1 < len(parts):
                 sentence = parts[i] + parts[i + 1]
@@ -49,11 +49,11 @@ class AliTextSplitter(CharacterTextSplitter):
 
         # 处理没有标点的情况
         if not sentences and text.strip():
-            sentences = [text.strip()] # [你好世界哈哈拜拜,]
+            sentences = [text.strip()]  # [你好世界哈哈拜拜,]
 
         return sentences
 
-    def _segment_with_model(self, sentences: List[str], threshold: float = 0.5) -> List[str]:
+    def _segment_with_model(self, sentences: list[str], threshold: float = 0.5) -> list[str]:
         """使用BERT模型进行段落分割"""
         if not sentences:
             return []
@@ -70,11 +70,7 @@ class AliTextSplitter(CharacterTextSplitter):
             for i, sentence in enumerate(sentences):
                 # 编码当前句子
                 inputs = self.tokenizer(
-                    sentence,
-                    return_tensors='pt',
-                    truncation=True,
-                    max_length=512,
-                    padding=True
+                    sentence, return_tensors="pt", truncation=True, max_length=512, padding=True
                 )
 
                 # 移动到相同设备
@@ -98,16 +94,16 @@ class AliTextSplitter(CharacterTextSplitter):
 
             # 判断是否需要在这里分割（下一个句子是段落开头）
             if i < len(sentences) - 1 and boundary_probs[i + 1] >= threshold:
-                paragraphs.append(''.join(current_paragraph))
+                paragraphs.append("".join(current_paragraph))
                 current_paragraph = []
 
         # 添加最后一个段落
         if current_paragraph:
-            paragraphs.append(''.join(current_paragraph))
+            paragraphs.append("".join(current_paragraph))
 
         return paragraphs
 
-    def split_text(self, text: str, threshold: float = 0.5) -> List[str]:
+    def split_text(self, text: str, threshold: float = 0.5) -> list[str]:
         """
         分割文本为段落
 
@@ -121,7 +117,7 @@ class AliTextSplitter(CharacterTextSplitter):
         # PDF模式下的文本预处理
         if self.pdf:
             text = re.sub(r"\n{3,}", r"\n", text)
-            text = re.sub(r'\s', " ", text)
+            text = re.sub(r"\s", " ", text)
             text = re.sub(r"\n\n", "", text)
 
         # 先分割成句子
@@ -138,7 +134,7 @@ class AliTextSplitter(CharacterTextSplitter):
         cleaned_paragraphs = []
         for para in paragraphs:
             # 移除多余的换行符和制表符
-            cleaned = re.sub(r'\n+', '\n', para.strip())
+            cleaned = re.sub(r"\n+", "\n", para.strip())
             if cleaned:
                 cleaned_paragraphs.append(cleaned)
 
@@ -162,6 +158,6 @@ class SimpleAliTextSplitter:
         # 创建实际的分割器
         self.splitter = AliTextSplitter(pdf=pdf, device=device)
 
-    def split_text(self, text: str) -> List[str]:
+    def split_text(self, text: str) -> list[str]:
         """简化的接口，直接调用分割器"""
         return self.splitter.split_text(text)

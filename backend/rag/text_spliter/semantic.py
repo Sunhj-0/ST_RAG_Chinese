@@ -10,7 +10,7 @@ from rag.core.embedding_provider import get_embeddings
 def _sentence_vectors(sentences):
     model = get_embeddings()
     for start in range(0, len(sentences), 32):
-        batch = sentences[start:start + 32]
+        batch = sentences[start : start + 32]
         vectors = np.asarray(model.encode_documents(batch)["dense"], dtype=np.float32)
         yield from vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
 
@@ -27,8 +27,8 @@ class SemanticSplitter:
         sentences = []
         start = 0
         for match in re.finditer(r'(?:[。！？!?；;]+|\.(?=\s)|\n+)[”’」』"）)]*\s*', text):
-            if text[start:match.end()].strip():
-                sentences.append(text[start:match.end()].strip())
+            if text[start : match.end()].strip():
+                sentences.append(text[start : match.end()].strip())
                 self.positions.append(match.end())
             start = match.end()
         if text[start:].strip():

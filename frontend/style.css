@@ -353,6 +353,9 @@
 #ci-menu #ci-progress { margin-left: 8px; }
 #ci-menu #ci-status, #ci-menu #ci-result:not(:empty) { display: block; margin-top: 10px; }
 #ci-menu #ci-status { color: var(--ci-accent); }
+#ci-menu #ci-model-settings small { display: block; overflow-wrap: anywhere; margin: 6px 0; }
+#ci-menu #ci-model-result { color: var(--ci-accent); display: block; margin-top: 6px; }
+#ci-menu #ci-remove-key { color: #f08080; }
 #ci-menu #ci-result { max-height: 12em; overflow-y: auto; }
 
 #ci-menu textarea { display: block; width: 100%; resize: vertical; margin: 4px 0 10px; }

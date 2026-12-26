@@ -1,0 +1,48 @@
+# 架构与数据流
+
+## 运行边界
+
+```text
+SillyTavern
+  manifest.json → frontend/index.js → rag.js → models.js / index-files.js
+                                       │  HTTP /api/*
+                                       ▼
+                  backend/main.py（单进程 FastAPI）
+                      ├─ model_settings.py → base/config.py
+                      ├─ index_files.py → ingestion.py → process_documents.py → document_loaders / text_spliter
+                      └─ vector_store.py → embedding_provider.py → 本地 BGE-M3 或 model_api.py
+                              │          → 本地 CrossEncoder 或 model_api.py
+                              └─ Milvus
+```
+
+根目录的 Windows、Linux 启动脚本通过 uv 创建独立 API 环境，调用 `backend/launcher.py` 检查依赖服务。完整本地环境仍可直接运行 `backend/main.py`。仅前端文件需要放入 SillyTavern。后端运行位置与网页静态目录分开，避免把配置、密钥、数据库和日志暴露给浏览器。
+
+## 索引
+
+1. 菜单收集后端相对路径、浏览器本机文件及 SillyTavern 资料库提取文本。选择入库时，后端把副本放在 `data/index_tmp` 的任务子目录中，内部编号用作文件名。任务清理不动原件。
+2. 加载器提取文本。TXT 和 Markdown 保留原文，优先以 UTF-8 读取，失败时尝试 GB18030。PDF、Word、PowerPoint 和图片使用对应解析器，OCR 在本地执行。
+3. `process_documents.py` 先分父块，再分子块。自动策略对 Markdown 使用专用切分器，其他文件使用中文递归。语义策略通过统一向量接口计算句间余弦距离，父子块复用同一页的结果。进度为子块起点的字符偏移除以本文件总字符数。
+4. `VectorStore` 按 32 条组织写入批次，API 客户端再按厂商批量限制拆分。模型稀疏向量按 IP 检索，BM25 由 Milvus 中文分析器生成。重排无需参与建库。
+5. 新集合使用描述字段保存模型标记。API 标记包含协议、地址、模型名和维度的摘要。这样即使向量维度相同也能拒绝不兼容的更新。无标记的历史集合按本地模式兼容读取。只读 BM25 查询无需模型标记匹配。
+6. `ingestion.py` 在更新已有集合时先检查模型和索引，再解析和分块，避免无效更新触发语义计费。同名更新执行 upsert。子块主键保留历史内容哈希，同一次导入的重复文本使用位置相关的备用主键。不同导入任务中的相同正文可能覆盖原主键。HTTP 和命令行任务 flush 后用强一致性回读主键和父块关系。失败时已提交的批次会保留。
+
+## 检索
+
+扩展监听 `CHAT_COMPLETION_PROMPT_READY` 和 `GENERATE_AFTER_COMBINE_PROMPTS`。默认使用当前输入，带历史时只补充用户与助手消息。后端按集合和进度查询子块，双路模式用 Milvus WeightedRanker 融合。相同父块只返回一次，进度取命中子块起点的最大值。重排开启且至少有两个不同父块时，按相关性降序取前 `candidate_m` 个。
+
+扩展负责在字数预算内把资料加入提示词。开启召回后，实际聊天以及扩展主动抓取上下文时都可能请求模型。SillyTavern 在扩展预览之外触发的后台干跑会跳过召回。HTTP 召回不生成最终回答。命令行的 `rag/main.py` 另经 `RAGSystem` 调用策略选择、问题改写和聊天模型，与 HTTP 共享入库、向量化及重排逻辑。
+
+## 状态与并发
+
+| 位置 | 内容 |
+| --- | --- |
+| 浏览器 localStorage | 连接地址、选中集合、召回开关、历史范围、注入模板及预算 |
+| `backend/config.ini` | 版本控制内的默认设置 |
+| `backend/data/config.ini` | 本地覆盖项，保存前校验并通过临时文件替换 |
+| `backend/data/secrets.json` | 菜单保存的独立密钥，API 只返回各用途是否已保存 |
+| Milvus | 文档正文、父子关系、进度、向量和索引 |
+| 后端进程 | 任务状态、操作锁、本地模型、HTTP 客户端和检索连接缓存 |
+
+检索、配置修改、密钥修改、删除集合及入库共用一把进程内互斥锁。进度预览单独只读，入库时暂停。多 worker 会破坏互斥与任务进度的一致性。重启不会恢复中断任务。前端掉线时原聊天仍可继续。
+
+部署和参数见[快速开始](quickstart.md)、[模型配置](models.md)、[接口规范](api.md)。

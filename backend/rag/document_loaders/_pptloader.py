@@ -1,49 +1,37 @@
-from typing import Iterator
-from langchain_core.documents import Document
-from langchain_core.document_loaders import BaseLoader
-from pptx import Presentation
-from PIL import Image
-import numpy as np
+from collections.abc import Iterator
 from io import BytesIO
+
+import numpy as np
+from langchain_core.document_loaders import BaseLoader
+from langchain_core.documents import Document
+from PIL import Image
+from pptx import Presentation
 from tqdm import tqdm
 
 from rag.document_loaders._ocr import get_ocr
 
 
 class OCRPPTLoader(BaseLoader):
-    """An example document loader that reads a file line by line."""
+    """按幻灯片顺序提取 PPTX 文本、表格和图片文字。"""
 
     def __init__(self, filepath: str) -> None:
-        """Initialize the loader with a file path.
-
-        Args:
-            filepath: The path to the ppt to load.
-        """
         self.filepath = filepath
 
     def lazy_load(self) -> Iterator[Document]:
-        # <-- Does not take any arguments
-        """A lazy loader that reads a file line by line.
-
-        When you're implementing lazy load methods, you should use a generator
-        to yield documents one by one.
-        """
-
         line = self.ppt2text(self.filepath)
         yield Document(page_content=line, metadata={"source": self.filepath})
 
     def ppt2text(self, filepath):
         # 打开指定路径的 PowerPoint 文件
         prs = Presentation(filepath)
-        # 获取 OCR 功能的实例
-        ocr = get_ocr()
+        ocr = None
         # 初始化一个空字符串，用于存储提取的文本内容
         resp = ""
 
         def extract_text(shape):
             # nonlocal指明resp非全局非局部，而是外部嵌套函数中的变量，
             # 允许内部函数访问和修改外部函数中定义的变量resp
-            nonlocal resp
+            nonlocal resp, ocr
 
             # 检查形状是否有文本框
             if shape.has_text_frame:
@@ -64,9 +52,10 @@ class OCRPPTLoader(BaseLoader):
             # 检查形状是否为图片（shape_type == 13）
             if shape.shape_type == 13:  # 13 表示图片
                 # 使用 BytesIO 打开图片数据并转换为图像对象
-                image = Image.open(BytesIO(shape.image.blob))
-                # 使用 OCR 处理图像并获取结果
-                result, _ = ocr(np.array(image))
+                if ocr is None:
+                    ocr = get_ocr()
+                with Image.open(BytesIO(shape.image.blob)) as image:
+                    result, _ = ocr(np.array(image))
                 if result:  # 如果 OCR 有结果
                     # 提取 OCR 结果中的文本行
                     ocr_result = [line[1] for line in result]
@@ -85,7 +74,7 @@ class OCRPPTLoader(BaseLoader):
         # 遍历所有幻灯片
         for slide_number, slide in enumerate(prs.slides, start=1):
             # 更新进度条描述，显示当前处理的幻灯片索引
-            b_unit.set_description("OCRPPTLoader slide index: {}".format(slide_number))
+            b_unit.set_description(f"OCRPPTLoader slide index: {slide_number}")
             b_unit.refresh()  # 刷新进度条显示
 
             # 按照从上到下、从左到右的顺序对形状进行排序遍历

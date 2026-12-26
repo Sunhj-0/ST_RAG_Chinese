@@ -1,4 +1,4 @@
-const extensions = ['.txt', '.md', '.pdf', '.docx', '.ppt', '.pptx', '.jpg', '.jpeg', '.png'];
+const extensions = ['.txt', '.md', '.pdf', '.docx', '.pptx', '.jpg', '.jpeg', '.png'];
 const groups = { bank: 'SillyTavern 资料库', documents: '后端文档目录', local: '本机文件' };
 
 export const filePickerHtml = Object.entries(groups).map(([key, label]) => `

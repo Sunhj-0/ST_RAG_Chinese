@@ -30,6 +30,9 @@ test('本机可分批添加和取消勾选，重连后忽略旧后端返回的�
     find('picker').files = [new File(['file'], 'invalid.exe')];
     find('picker').onchange();
     assert.match(find('progress').textContent, /不支持/);
+    find('picker').files = [new File(['file'], '旧版.ppt')];
+    find('picker').onchange();
+    assert.match(find('progress').textContent, /不支持.*旧版.ppt/);
     picker.reset();
     pending.resolve({ files: ['a.txt'] });
     await reading;
@@ -178,6 +181,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     let names = ['book'];
     const requests = [];
     const answers = [];
+    globalThis.location = { hostname: 'localhost' };
     globalThis.localStorage = {
         getItem: () => JSON.stringify(settings),
         setItem: (_, value) => { settings = JSON.parse(value); },
@@ -197,6 +201,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         delete globalThis.localStorage;
         delete globalThis.Option;
         delete globalThis.confirm;
+        delete globalThis.location;
     });
     const { mountMenu } = await import('../frontend/rag.js?menu');
     const nodes = {};
@@ -212,8 +217,19 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         querySelector: node,
     };
     const config = { retrieval: { hybrid_mode: 'dense_sparse', dense_index: 'FLAT' }, rerank_available: true };
+    const modelSaves = [];
+    let failSave = false;
+    node('kind').options = [{ value: 'dense_sparse' }, { value: 'dense_bm25' }];
+    node('hybrid_mode').options = ['dense_sparse', 'sparse', 'bm25', 'dense_bm25', 'dense'].map(value => ({ value }));
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         const path = new URL(url).pathname;
+        if (path.startsWith('/api/model')) {
+            modelSaves.push({ path, ...options });
+            if (path === '/api/model-keys/shared') config.models.saved_keys.shared = options.method === 'PUT';
+            if (path === '/api/models' && failSave) return Response.json({ detail: '模型错误' }, { status: 422 });
+            if (path === '/api/models') Object.assign(config.models, JSON.parse(options.body));
+            return Response.json(config);
+        }
         if (path === '/api/config') return Response.json(config);
         if (path === '/api/collections') return Response.json({ database: 'strag', names, indexes: {} });
         if (path === '/api/documents') return Response.json({ files: ['子目录/书.txt'] });
@@ -282,4 +298,67 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     assert.equal(settings.collection, 'book');
     node('host').oninput();
     assert.equal(node('#ci-documents-count').textContent, '未选择');
+    config.models = { embedding_provider: 'api', embedding: 'text-embedding-v4', embedding_available: true,
+        rerank_provider: 'api', rerank: 'qwen3-rerank', index_mode: 'dense_bm25' };
+    await node('#ci-connect').onclick();
+    assert.equal(node('kind').value, 'dense_bm25');
+    assert.equal(node('hybrid_mode').value, 'dense_bm25');
+    assert.deepEqual(node('hybrid_mode').options.map(o => o.disabled), [true, true, false, false, false]);
+    assert.match(node('#ci-providers').textContent, /text-embedding-v4.*保存新的检索参数/);
+    assert.match(node('#ci-model').textContent, /qwen3-rerank/);
+    config.models.embedding_provider = 'dashscope';
+    await node('#ci-connect').onclick();
+    assert.equal(node('kind').options[0].disabled, false);
+    assert.equal(node('hybrid_mode').value, 'dense_sparse');
+    config.models.saved_keys = { shared: false, embedding: false, rerank: false };
+    node('key_scope').value = 'shared';
+    location.hostname = '192.168.0.8';
+    await node('#ci-connect').onclick();
+    assert.equal(node('#ci-model-settings').hidden, true);
+    location.hostname = 'localhost';
+    await node('#ci-connect').onclick();
+    assert.equal(node('#ci-model-settings').hidden, false);
+    await node('#ci-documents-reload').onclick();
+    node('#ci-documents-all').onclick();
+    node('#ci-aliyun').onclick();
+    node('rerank_model').value = 'invalid name';
+    node('model_secret').value = 'mock-password';
+    await node('#ci-save-models').onclick();
+    assert.equal(modelSaves.length, 0);
+    node('#ci-aliyun').onclick();
+    node('model_secret').value = 'mock-password';
+    await node('#ci-save-models').onclick();
+    assert.equal(node('model_secret').value, '');
+    assert.equal(modelSaves[0].body, 'mock-password');
+    assert.equal(modelSaves[0].headers['X-ST-RAG'], 'models');
+    assert.equal(modelSaves[0].headers['Content-Type'], 'text/plain');
+    assert.equal(JSON.parse(modelSaves[1].body).embedding_model, 'text-embedding-v4');
+    assert.equal(modelSaves[1].body.includes('mock-password'), false);
+    assert.equal(JSON.stringify(settings).includes('mock-password'), false);
+    assert.match(node('model_secret').placeholder, /已保存/);
+    assert.match(node('#ci-documents-count').textContent, /1 \/ 1/);
+    assert.equal(node('kind').options[0].disabled, true);
+    node('model_secret').value = 'replacement';
+    failSave = true;
+    await node('#ci-save-models').onclick();
+    assert.match(node('#ci-model-result').textContent, /密钥已保存.*模型错误/);
+    assert.equal(node('model_secret').value, '');
+    failSave = false;
+    config.models.shared_key_allowed = false;
+    await node('#ci-connect').onclick();
+    assert.equal(node('model_secret').disabled, true);
+    assert.equal(node('#ci-remove-key').disabled, false);
+    node('key_scope').value = 'embedding';
+    node('key_scope').onchange();
+    assert.equal(node('model_secret').disabled, false);
+    node('key_scope').value = 'shared';
+    node('key_scope').onchange();
+    answers.push(true);
+    await node('#ci-remove-key').onclick();
+    assert.equal(modelSaves.at(-1).method, 'DELETE');
+    assert.equal(node('#ci-remove-key').disabled, true);
+    node('model_secret').value = 'pending';
+    node('host').oninput();
+    assert.equal(node('model_secret').value, '');
+    assert.equal(node('#ci-model-settings').hidden, true);
 });

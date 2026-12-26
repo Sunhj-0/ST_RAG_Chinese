@@ -1,4 +1,5 @@
 """本地 SillyTavern RAG 服务。使用单个 Uvicorn worker。"""
+
 import os
 import re
 from contextlib import ExitStack, closing, contextmanager
@@ -8,15 +9,42 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, Json
+from pymilvus.exceptions import MilvusException
 
 from base import Config, logger
 from index_files import available_documents, stage_files, staging_root
+from model_settings import (
+    KeyScope,
+    ModelSettings,
+    default_index_mode,
+    local_rerank_available,
+    model_status,
+    require_local,
+)
+from rag.core.ingestion import ingest
+from rag.core.model_api import ModelAPIError
 from rag.core.vector_store import (
-    COLLECTION_PATTERN, database_client, document_id, drop_collection, get_vector_store, preview_children,
+    COLLECTION_PATTERN,
+    collection_names,
+    collection_schema,
+    database_client,
+    drop_collection,
+    get_vector_store,
+    preview_children,
+    validate_embedding_mode,
 )
 
 
@@ -31,7 +59,9 @@ class ClientIPMiddleware:
                 address = ip_address(client[0]) if client else None
             except ValueError:
                 address = None
-            if address is None or not (address.is_loopback or any(address in net for net in Config.ALLOWED_CLIENTS)):
+            if address is None or not (
+                address.is_loopback or any(address in net for net in Config.ALLOWED_CLIENTS)
+            ):
                 response = JSONResponse({"detail": "客户端 IP 未获授权"}, status_code=403)
                 await response(scope, receive, send)
                 return
@@ -80,7 +110,7 @@ app = FastAPI(title="ST RAG 中文检索")
 app.add_middleware(OriginMiddleware)
 app.add_middleware(ClientIPMiddleware)
 operation = Lock()
-job = dict(state="idle", done=0, total=0, message="等待向量化")
+job = {"state": "idle", "done": 0, "total": 0, "message": "等待向量化"}
 
 
 class Retrieval(BaseModel):
@@ -109,7 +139,7 @@ CollectionName = Annotated[str, Field(pattern=COLLECTION_PATTERN)]
 class IndexRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     collection: CollectionName
-    mode: Literal["dense_sparse", "dense_bm25"] = "dense_sparse"
+    mode: Literal["dense_sparse", "dense_bm25"] = Field(default_factory=lambda: default_index_mode(Config))
     confirm_update: CollectionName | None = None
 
 
@@ -151,32 +181,95 @@ def exclusive():
         operation.release()
 
 
+def rerank_available():
+    if Config.RERANK_API:
+        return bool(Config.RERANK_API.key)
+    return local_rerank_available(Config)
+
+
 @app.get("/api/config")
 def settings():
     return {
         "retrieval": {key: getattr(Config, key.upper()) for key in Retrieval.model_fields},
         "device": Config.DEVICE,
-        "rerank_available": Path(Config.RERANK_MODEL_PATH).is_dir(),
+        "rerank_available": rerank_available(),
+        "models": model_status(Config),
     }
+
+
+@app.put("/api/models")
+def configure_models(request: Request, data: ModelSettings):
+    require_local(request)
+    with exclusive():
+        changes = {"model": data.model_dump()}
+        retrieval = {}
+        if data.embedding_provider == "api" and Config.HYBRID_MODE in ("dense_sparse", "sparse"):
+            retrieval["hybrid_mode"] = "dense_bm25"
+        if data.rerank_provider == "local" and not local_rerank_available(Config):
+            retrieval["rerank_enabled"] = False
+        if retrieval:
+            changes["retrieval"] = retrieval
+        try:
+            Config.update(changes)
+        except ValueError as exc:
+            raise HTTPException(422, "无法保存模型参数，请检查后端配置") from exc
+        except OSError as exc:
+            raise HTTPException(503, "无法写入后端配置，请检查目录权限") from exc
+        return settings()
+
+
+@app.put("/api/model-keys/{scope}")
+@app.delete("/api/model-keys/{scope}")
+async def manage_key(request: Request, scope: KeyScope):
+    require_local(request)
+    # 不交给 Pydantic 解析密钥，避免自动的 422 错误回显原始输入。
+    value = None
+    if request.method == "PUT":
+        if scope == "shared" and not Config.SHARED_KEY_ALLOWED:
+            raise HTTPException(422, "服务来源不同，请分别保存向量与重排密钥")
+        raw = bytearray()
+        async for chunk in request.stream():
+            if not chunk.isascii() or len(raw) + len(chunk) > 2048:
+                raise HTTPException(422, "无效的 API 密钥")
+            raw.extend(chunk)
+        value = raw.decode("ascii").strip()
+    with exclusive():
+        try:
+            Config.save_key(scope, value)
+        except ValueError as exc:
+            raise HTTPException(422, "请检查密钥或后端密钥文件格式") from exc
+        except OSError as exc:
+            raise HTTPException(503, "无法写入后端密钥文件，请检查目录权限") from exc
+        return settings()
 
 
 @app.put("/api/config")
 def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all"):
     with exclusive():
-        index_fields = {"chunk_strategy", "parent_chunk_size", "child_chunk_size", "chunk_overlap", "dense_index"}
+        index_fields = {
+            "chunk_strategy",
+            "parent_chunk_size",
+            "child_chunk_size",
+            "chunk_overlap",
+            "dense_index",
+        }
         changes = data.model_dump()
         if scope != "all":
             changes = {k: v for k, v in changes.items() if (k in index_fields) == (scope == "index")}
-        if scope != "index" and data.rerank_enabled and not Path(Config.RERANK_MODEL_PATH).is_dir():
-            raise HTTPException(422, "未安装重排模型")
+        if scope != "index" and data.rerank_enabled and not rerank_available():
+            raise HTTPException(422, "未配置重排 API 密钥" if Config.RERANK_API else "未安装重排模型")
         if scope != "search" and data.child_chunk_size > data.parent_chunk_size:
             raise HTTPException(422, "子块不能大于父块")
         if scope != "index" and data.candidate_m > data.retrieval_k:
             raise HTTPException(422, "返回父块数不能超过召回数")
         try:
+            if scope != "index":
+                validate_embedding_mode(data.hybrid_mode)
             Config.update({"retrieval": changes})
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, "无法写入后端配置，请检查目录权限") from exc
         return settings()
 
 
@@ -184,7 +277,7 @@ def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all")
 def collections():
     try:
         with closing(database_client()) as client:
-            names = sorted(client.list_collections())
+            names = sorted(collection_names(client))
             indexes = {}
             details = {}
             for name in names:
@@ -192,16 +285,21 @@ def collections():
                 info = details[name] = {}
                 try:
                     info["rows"] = client.get_collection_stats(name)["row_count"]
-                    fields = client.describe_collection(name)["fields"]
+                    fields = collection_schema(client, name)["fields"]
                     info["progress"] = any(f["name"] == "progress" for f in fields)
                     available = client.list_indexes(name)
                     if "dense_vector" in available:
                         indexes[name] = client.describe_index(name, "dense_vector")["index_type"]
                     if "sparse_vector" in available:
                         info["sparse_metric"] = client.describe_index(name, "sparse_vector")["metric_type"]
-                except Exception:
+                except (MilvusException, RuntimeError, OSError, KeyError, TypeError, ValueError):
                     logger.warning("集合 %s 的部分信息无法读取", name, exc_info=True)
-            return {"database": Config.MILVUS_DATABASE, "names": names, "indexes": indexes, "details": details}
+            return {
+                "database": Config.MILVUS_DATABASE,
+                "names": names,
+                "indexes": indexes,
+                "details": details,
+            }
     except Exception as exc:
         logger.exception("读取集合失败")
         raise HTTPException(503, "无法读取 Milvus 集合") from exc
@@ -242,55 +340,46 @@ def recall(data: Query):
     with exclusive():
         try:
             store = get_vector_store(data.collection, create=False)
-            docs = store.hybrid_search_with_rerank(data.query,
-                                                   progress_min=data.progress_min, progress_max=data.progress_max)
+            docs = store.hybrid_search_with_rerank(
+                data.query, progress_min=data.progress_min, progress_max=data.progress_max
+            )
+        except ModelAPIError as exc:
+            raise HTTPException(502, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
             logger.exception("召回失败")
             raise HTTPException(503, "召回失败，请检查模型和 Milvus 日志") from exc
-        return {"items": [{"text": d.page_content, "source": store.collection_name,
-                           "progress": d.metadata.get("progress")} for d in docs]}
-
-
-def verify(store, documents):
-    for start in range(0, len(documents), 512):
-        batch = documents[start:start + 512]
-        ids = [document_id(d) for d in batch]
-        rows = store.client.get(store.collection_name, ids=ids, output_fields=["id", "parent_id"],
-                                consistency_level="Strong")
-        parents = {row["id"]: row["parent_id"] for row in rows}
-        if any(parents.get(key) != d.metadata["parent_id"] for key, d in zip(ids, batch)):
-            raise ValueError("部分子块未正确写入，请重新向量化")
-
-
-def ingest(request, directory, source_paths):
-    from rag.core.process_documents import process_documents
-
-    docs = process_documents(directory, strict=True, source_paths=source_paths)
-    if not docs:
-        raise ValueError("文档目录为空")
-    job.update(total=len(docs), message="正在写入")
-    store = get_vector_store(request.collection, create=True, mode=request.mode,
-                             update=request.confirm_update is not None)
-    with closing(store.client):
-        for start in range(0, len(docs), 32):
-            batch = docs[start:start + 32]
-            store.add_documents(batch)
-            job.update(done=start + len(batch))
-        job.update(message="正在核对主键和父块")
-        store.client.flush(store.collection_name)
-        verify(store, docs)
+        return {
+            "items": [
+                {
+                    "text": d.page_content,
+                    "source": store.collection_name,
+                    "progress": d.metadata.get("progress"),
+                }
+                for d in docs
+            ]
+        }
 
 
 def run_job(request, directory, source_paths, resources):
     try:
         with resources:
-            ingest(request, directory, source_paths)
+            ingest(
+                request.collection,
+                directory,
+                mode=request.mode,
+                update=request.confirm_update is not None,
+                source_paths=source_paths,
+                progress=job.update,
+            )
         job.update(state="success", message="已入库并校验")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 后台任务必须将任意加载器异常转换为终态并释放互斥锁。
         logger.exception("向量化失败")
-        job.update(state="error", message=str(exc) if isinstance(exc, ValueError) else "入库失败，请检查后端日志")
+        job.update(
+            state="error",
+            message=str(exc) if isinstance(exc, (ValueError, ModelAPIError)) else "入库失败，请检查后端日志",
+        )
     finally:
         operation.release()
 
@@ -306,19 +395,26 @@ def start(tasks: BackgroundTasks, request: IndexRequest):
 
 
 @app.post("/api/index/selected", status_code=202)
-def start_selected(tasks: BackgroundTasks, options: Annotated[Json[SelectedIndexRequest], Form()],
-                   x_st_rag: Annotated[Literal["index"], Header()],
-                   files: Annotated[list[UploadFile], File()] = [],
-                   attachments: Annotated[list[UploadFile], File()] = []):
-    return schedule(tasks, options, files, attachments)
+def start_selected(
+    tasks: BackgroundTasks,
+    options: Annotated[Json[SelectedIndexRequest], Form()],
+    x_st_rag: Annotated[Literal["index"], Header()],
+    files: Annotated[list[UploadFile] | None, File()] = None,
+    attachments: Annotated[list[UploadFile] | None, File()] = None,
+):
+    return schedule(tasks, options, files or (), attachments or ())
 
 
 def schedule(tasks, request, files=(), attachments=()):
+    try:
+        validate_embedding_mode(request.mode, create=True)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not operation.acquire(blocking=False):
         raise HTTPException(409, "已有任务正在执行")
     try:
         with closing(database_client()) as client:
-            exists = request.collection in client.list_collections()
+            exists = request.collection in collection_names(client)
         if exists and request.confirm_update != request.collection:
             raise HTTPException(409, "集合已存在，请再次确认按主键更新")
         if not exists and request.confirm_update is not None:
@@ -330,7 +426,9 @@ def schedule(tasks, request, files=(), attachments=()):
                 root.mkdir(parents=True, exist_ok=True)
                 directory = resources.enter_context(TemporaryDirectory(dir=root))
                 sources = stage_files(Config, Path(directory), request.documents, files, attachments)
-            job.update(state="running", done=0, total=0, collection=request.collection, message="正在读取文档")
+            job.update(
+                state="running", done=0, total=0, collection=request.collection, message="正在读取文档"
+            )
             # 响应结束后上传流可能已关闭，后台任务只接收副本并负责清理。
             tasks.add_task(run_job, request, directory, sources, resources.pop_all())
         return progress()
@@ -343,9 +441,18 @@ def schedule(tasks, request, files=(), attachments=()):
         raise HTTPException(503, "无法检查集合或暂存文件，请检查后端日志") from exc
 
 
-if __name__ == "__main__":
+def serve():
     import uvicorn
 
+    Config.check_private_directory()
     # 按实际 TCP 对端执行 IP 白名单，忽略请求中的转发地址。
-    uvicorn.run(app, host=os.getenv("ST_RAG_HOST", Config.LISTEN_HOST),
-                port=int(os.getenv("ST_RAG_PORT", "8001")), proxy_headers=False)
+    uvicorn.run(
+        app,
+        host=os.getenv("ST_RAG_HOST", Config.LISTEN_HOST),
+        port=int(os.getenv("ST_RAG_PORT", "8001")),
+        proxy_headers=False,
+    )
+
+
+if __name__ == "__main__":
+    serve()

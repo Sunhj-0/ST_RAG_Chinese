@@ -1,4 +1,5 @@
 """文件列表和单次入库任务的暂存区。"""
+
 import hashlib
 import os
 import shutil
@@ -29,8 +30,9 @@ def available_documents(config):
     for folder, directories, files in os.walk(root, onerror=fail):
         parent = Path(folder)
         # 同时跳过符号链接、Windows 目录联接和暂存目录。
-        directories[:] = sorted(name for name in directories
-                                if parent / name != temporary and regular_path(parent / name))
+        directories[:] = sorted(
+            name for name in directories if parent / name != temporary and regular_path(parent / name)
+        )
         for name in sorted(files):
             path = parent / name
             if path.suffix.lower() in document_loaders and regular_path(path) and path.is_file():
@@ -65,8 +67,11 @@ def stage_files(config, directory, documents, files, attachments):
         for upload in uploads:
             name = upload.filename or ""
             suffix = Path(name).suffix.lower()
-            if (any(c in name for c in "/\\\0") or suffix not in document_loaders
-                    or (kind == "databank" and suffix != ".txt")):
+            if (
+                any(c in name for c in "/\\\0")
+                or suffix not in document_loaders
+                or (kind == "databank" and suffix != ".txt")
+            ):
                 raise HTTPException(422, "上传的文件名或格式不受支持")
             target = destination(suffix)
             digest = hashlib.sha256()

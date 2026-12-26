@@ -1,30 +1,32 @@
 import hashlib
 import os
 from datetime import datetime
-from base import Config, logger
+from pathlib import Path
+
 from langchain_core.documents import Document
 
+from base import Config, logger
 from rag.document_loaders import (
-    OCRDOCLoader, OCRPDFLoader, OCRIMGLoader,
-    OCRPPTLoader, TextLoader, UnstructuredMarkdownLoader
+    OCRDOCLoader,
+    OCRIMGLoader,
+    OCRPDFLoader,
+    OCRPPTLoader,
+    TextLoader,
 )
-from rag.text_spliter import (
-    ChineseRecursiveTextSplitter, MarkdownTextSplitter
-)
+from rag.text_spliter import ChineseRecursiveTextSplitter, MarkdownTextSplitter
 from rag.text_spliter.semantic import SemanticSplitter
-
 
 document_loaders = {
     ".txt": TextLoader,
-    ".md": UnstructuredMarkdownLoader,
+    ".md": TextLoader,
     ".pdf": OCRPDFLoader,
     ".docx": OCRDOCLoader,
-    ".ppt": OCRPPTLoader,
     ".pptx": OCRPPTLoader,
     ".jpg": OCRIMGLoader,
     ".jpeg": OCRIMGLoader,
     ".png": OCRIMGLoader,
 }
+
 
 def load_documents_from_directory(directory_path, *, strict=False, source_paths=None):
     documents = []
@@ -32,10 +34,14 @@ def load_documents_from_directory(directory_path, *, strict=False, source_paths=
     def fail(error):
         raise error
 
+    # 整目录入库也要跳过链接及 Windows 目录联接，避免把目录外的内容送给模型。
     for root, folders, files in os.walk(directory_path, onerror=fail if strict else None):
+        parent = Path(root).resolve()
         files.sort()
-        folders.sort()
+        folders[:] = sorted(name for name in folders if (parent / name).resolve() == parent / name)
         for file in files:
+            if (parent / file).is_symlink() or not (parent / file).is_file():
+                continue
             file_path = os.path.join(root, file)
             # 暂存文件使用内部编号，分块和主键仍使用稳定的原始路径。
             source = source_paths[file] if source_paths is not None else file_path
@@ -43,15 +49,7 @@ def load_documents_from_directory(directory_path, *, strict=False, source_paths=
             if file_extension in document_loaders:
                 try:
                     loader_class = document_loaders[file_extension]
-                    if file_extension == ".txt":
-                        try:
-                            loaded_docs = loader_class(file_path, encoding="utf-8-sig").load()
-                        except RuntimeError as exc:
-                            if not isinstance(exc.__cause__, UnicodeDecodeError):
-                                raise
-                            loaded_docs = loader_class(file_path, encoding="gb18030").load()
-                    else:
-                        loaded_docs = loader_class(file_path).load()
+                    loaded_docs = loader_class(file_path).load()
                     if strict and not any(d.page_content.strip() for d in loaded_docs):
                         raise ValueError("文件没有可提取的文本")
                     for doc in loaded_docs:
@@ -61,7 +59,7 @@ def load_documents_from_directory(directory_path, *, strict=False, source_paths=
                     documents.extend(loaded_docs)
                     logger.info(f"成功加载文件: {file_path}")
                 except Exception as e:
-                    logger.error(f"加载文件 {file_path} 失败: {str(e)}")
+                    logger.error(f"加载文件 {file_path} 失败: {e!s}")
                     if strict:
                         raise ValueError(f"加载失败：{os.path.basename(source)}") from e
             else:
@@ -70,8 +68,16 @@ def load_documents_from_directory(directory_path, *, strict=False, source_paths=
                 logger.warning(f"不支持的文件类型: {file_path}")
     return documents
 
-def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=None, chunk_overlap=None,
-                      *, strict=False, source_paths=None) -> list[Document]:
+
+def process_documents(
+    directory_path,
+    parent_chunk_size=None,
+    child_chunk_size=None,
+    chunk_overlap=None,
+    *,
+    strict=False,
+    source_paths=None,
+) -> list[Document]:
     parent_chunk_size = parent_chunk_size if parent_chunk_size is not None else Config.PARENT_CHUNK_SIZE
     child_chunk_size = child_chunk_size if child_chunk_size is not None else Config.CHILD_CHUNK_SIZE
     chunk_overlap = chunk_overlap if chunk_overlap is not None else Config.CHUNK_OVERLAP
@@ -94,14 +100,18 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
         path = doc.metadata["file_path"]
         logger.info("处理文档: %s, 切块策略: %s", path, strategy)
         if strategy == "semantic":
-            semantic = SemanticSplitter(doc.page_content, child_chunk_size, chunk_overlap)
-            parent_docs = semantic.split(doc, parent_chunk_size)
+            child_splitter = SemanticSplitter(doc.page_content, child_chunk_size, chunk_overlap)
+            parent_docs = child_splitter.split(doc, parent_chunk_size)
         else:
             markdown = strategy == "auto" and os.path.splitext(path)[1].lower() == ".md"
             splitter = MarkdownTextSplitter if markdown else ChineseRecursiveTextSplitter
-            options = dict(chunk_overlap=chunk_overlap, add_start_index=True)
-            parent_docs = splitter(chunk_size=parent_chunk_size, **options).split_documents([doc])
-            child_splitter = splitter(chunk_size=child_chunk_size, **options)
+            parent_splitter = splitter(
+                chunk_size=parent_chunk_size, chunk_overlap=chunk_overlap, add_start_index=True
+            )
+            parent_docs = parent_splitter.split_documents([doc])
+            child_splitter = splitter(
+                chunk_size=child_chunk_size, chunk_overlap=chunk_overlap, add_start_index=True
+            )
         for j, parent_doc in enumerate(parent_docs):
             # 保持历史主键哈希的固定前缀，避免同名更新产生重复记录。
             identity = ("memory", doc.metadata["file_path"], j, parent_doc.page_content)
@@ -112,8 +122,11 @@ def process_documents(directory_path, parent_chunk_size=None, child_chunk_size=N
             parent_doc.metadata["parent_content"] = parent_doc.page_content
 
             parent_start = parent_doc.metadata["start_index"]
-            sub_chunks = (semantic.split(parent_doc, child_chunk_size, parent_start)
-                          if strategy == "semantic" else child_splitter.split_documents([parent_doc]))
+            sub_chunks = (
+                child_splitter.split(parent_doc, child_chunk_size, parent_start)
+                if isinstance(child_splitter, SemanticSplitter)
+                else child_splitter.split_documents([parent_doc])
+            )
             for k, sub_chunk in enumerate(sub_chunks):
                 child_start = sub_chunk.metadata["start_index"]
                 if min(parent_start, child_start) < 0:

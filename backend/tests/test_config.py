@@ -45,8 +45,12 @@ class SettingsTest(unittest.TestCase):
         self.cfg.update({"prompts": {"rag": template}})
         self.assertEqual(Settings(self.root).PROMPTS["rag"], template)
         old = self.cfg.local_path.read_bytes()
-        for changes in ({"prompts": {"rag": "{unknown}"}}, {"retrieval": {"rerank_enabled": "x"}},
-                        {"app": {"valid_sources": "not_json"}}, {"log": {"bad": 1}}):
+        for changes in (
+            {"prompts": {"rag": "{unknown}"}},
+            {"retrieval": {"rerank_enabled": "x"}},
+            {"app": {"valid_sources": "not_json"}},
+            {"log": {"bad": 1}},
+        ):
             with self.assertRaises(ValueError):
                 self.cfg.update(changes)
             self.assertEqual(self.cfg.local_path.read_bytes(), old)
@@ -56,7 +60,7 @@ class SettingsTest(unittest.TestCase):
         module = importlib.import_module("base.logger")
         handler = module.ConfiguredHandler()
         self.addCleanup(handler.close)
-        record = logging.makeLogRecord(dict(name="test", levelno=20, msg="日志"))
+        record = logging.makeLogRecord({"name": "test", "levelno": 20, "msg": "日志"})
         with patch.object(module, "Config", self.cfg), patch.object(handler.console, "emit") as emit:
             self.cfg.update({"log": {"enabled": False}})
             handler.emit(record)
@@ -68,8 +72,13 @@ class SettingsTest(unittest.TestCase):
             self.assertTrue(list((self.root / "logs").glob("*.log")))
 
     def test_invalid_retrieval_settings(self):
-        for fields in ({"hybrid_mode": "other"}, {"dense_weight": 0, "sparse_weight": 0},
-                       {"dense_k": -1}, {"nprobe": 129}, {"sparse_drop_ratio": 1}):
+        for fields in (
+            {"hybrid_mode": "other"},
+            {"dense_weight": 0, "sparse_weight": 0},
+            {"dense_k": -1},
+            {"nprobe": 129},
+            {"sparse_drop_ratio": 1},
+        ):
             with self.assertRaises(ValueError):
                 self.cfg.update({"retrieval": fields})
             self.assertFalse(self.cfg.local_path.exists())
@@ -84,7 +93,8 @@ class SettingsTest(unittest.TestCase):
         self.cfg.local_path.parent.mkdir(exist_ok=True)
         self.cfg.local_path.write_text(
             "[milvus]\ncollection_name=book\nbm25_collection_name=book\n[app]\nvalid_sources=invalid\n",
-            encoding="utf8")
+            encoding="utf8",
+        )
         self.cfg.reload()
         self.assertFalse(hasattr(self.cfg, "MILVUS_COLLECTION"))
         self.assertFalse(hasattr(self.cfg, "VALID_SOURCES"))

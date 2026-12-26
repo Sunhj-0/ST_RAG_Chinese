@@ -1,4 +1,5 @@
 import { filePickerHtml, indexForm, mountFilePicker } from './index-files.js';
+import { modelPanel, mountModels } from './models.js';
 
 const key = 'st-rag.connection.v1';
 const defaults = { host: 'http://127.0.0.1', port: 8001, enabled: false, budget: 2400,
@@ -27,10 +28,15 @@ export function endpoint({ host, port }) {
 
 async function api(path, method = 'GET', body, target = connection) {
     const upload = body instanceof FormData;
+    const secret = path.startsWith('model-keys/');
+    const headers = upload ? { 'X-ST-RAG': 'index' } : {};
+    if (secret || path === 'models') headers['X-ST-RAG'] = 'models';
+    if (!upload && body) headers['Content-Type'] = secret ? 'text/plain' : 'application/json';
     const response = await fetch(endpoint(target) + '/api/' + path, {
-        method, cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(upload ? 600000 : 15000),
-        headers: upload ? { 'X-ST-RAG': 'index' } : body ? { 'Content-Type': 'application/json' } : {},
-        body: upload ? body : JSON.stringify(body),
+        method, cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.timeout(upload ? 600000 : path === 'recall' ? 75000 : 15000),
+        headers,
+        body: upload || secret ? body : JSON.stringify(body),
     });
     const data = await response.json();
     if (!response.ok) {
@@ -72,7 +78,9 @@ function retrievalQuery(messages, index, context, draft, target) {
     // 优先取真实对话，避免将补全提示词中的示例对话送入检索。
     const chat = context.chat?.length ? context.chat : messages ?? [];
     const last = chat.findLastIndex(m => role(m) === 'user');
-    const current = draft || messageText(messages?.[index]) || messageText(chat[last]);
+    // ST 可能在组装提示词时加入附件正文、用户名前缀等。当前轮已写入聊天时仅取原始输入。
+    const recorded = last === chat.length - 1 && chat[last]?.is_user === true;
+    const current = draft || (recorded ? messageText(chat[last]) : messageText(messages?.[index]) || messageText(chat[last]));
     if (!current) return '';
     const input = Array.from(current).slice(-4096);
     const parts = [input.join('')];
@@ -191,7 +199,7 @@ export function mountMenu(form, inspect, invalidate) {
     form.innerHTML = `
         <button type="button" id="ci-inspect">查看上下文 <span>›</span></button>
         <label class="ci-switch"><input type="checkbox" name="enabled"> 数据召回 · 加入上下文</label>
-        <small>开启后会将所选检索内容发送到下方后端。请仅连接可信服务。</small>
+        <small>开启后，聊天和查看上下文会将检索内容发送到下方后端。预览可能包含未发送的草稿，使用模型 API 可能产生费用。请仅连接可信服务。</small>
         <div class="ci-grid">
             <label>后端地址<input name="host" placeholder="http://192.168.31.61" required></label>
             <label>端口<input type="number" name="port" min="1" max="65535" required></label>
@@ -208,6 +216,8 @@ export function mountMenu(form, inspect, invalidate) {
         </details>
         <fieldset disabled>
             <legend>Milvus 集合管理</legend>
+            <small id="ci-providers"></small>
+            ${modelPanel}
             <details id="ci-catalog">
                 <summary>检索集合 · <span id="ci-selected">未选择</span></summary>
                 <small id="ci-database"></small>
@@ -232,7 +242,7 @@ export function mountMenu(form, inspect, invalidate) {
                     </select></label>
                     ${inputs(chunks)}
                 </div>
-                <small>自动模式对 Markdown 使用专用切分器，其余使用中文递归。语义切分使用 BGE-M3 判断句间分界，入库较慢。</small>
+                <small>自动模式对 Markdown 使用专用切分器，其余使用中文递归。语义切分会额外向量化原文语句，使用 API 时可能产生额外费用。</small>
                 <small>新名称会创建集合，已有集合需再次确认后按主键更新，旧块不会自动删除。修改索引或分块请使用新名称。</small>
                 <button type="button" id="ci-index">保存分块与索引并向量化</button>
                 </fieldset>
@@ -251,7 +261,7 @@ export function mountMenu(form, inspect, invalidate) {
                         <option value="dense_sparse">稠密 + 稀疏</option>
                         <option value="dense_bm25">稠密 + BM25</option>
                         <option value="dense">仅稠密</option>
-                        <option value="sparse">仅 BGE-M3 稀疏</option>
+                        <option value="sparse">仅稀疏向量</option>
                         <option value="bm25">仅 BM25</option>
                 </select></label>
                 <div>子块起点范围 <output id="ci-range"></output></div>
@@ -276,6 +286,13 @@ export function mountMenu(form, inspect, invalidate) {
     const group = form.querySelector('fieldset');
     const status = find('status');
     const picker = mountFilePicker(find, () => api('documents'));
+    const showModels = mountModels(el, find, api, info => {
+        updateModelStatus(info);
+        saved = info.retrieval;
+        updateFields();
+        find('result').textContent = '';
+        invalidate();
+    });
     let saved;
     let catalog = null;
     let refreshId = 0;
@@ -374,6 +391,7 @@ export function mountMenu(form, inspect, invalidate) {
     let version = 0;
     function disconnect() {
         version++;
+        showModels();
         picker.reset();
         find('inputs').disabled = false;
         clearTimeout(timer);
@@ -524,10 +542,8 @@ export function mountMenu(form, inspect, invalidate) {
         el.enabled.checked = connection.enabled;
         el.enabled.disabled = false;
         for (const [name] of [...fields, ...chunks]) el[name].value = info.retrieval[name];
-        el.hybrid_mode.value = info.retrieval.hybrid_mode;
-        el.rerank_enabled.checked = info.retrieval.rerank_enabled;
-        el.rerank_enabled.disabled = !info.rerank_available && !info.retrieval.rerank_enabled;
-        find('model').textContent = info.rerank_available ? '' : '未安装模型';
+        showModels(info.models, target);
+        updateModelStatus(info, true);
         el.dense_index.value = info.retrieval.dense_index;
         el.chunk_strategy.value = info.retrieval.chunk_strategy ?? 'auto';
         resetCatalog('正在读取集合…');
@@ -535,6 +551,36 @@ export function mountMenu(form, inspect, invalidate) {
         status.textContent = '已连接 · ' + address + ' · ' + info.device;
         await poll();
     });
+    function updateModelStatus(info, initial = false) {
+        const models = info.models;
+        const remote = models && models.embedding_provider !== 'local';
+        const denseOnly = models?.embedding_provider === 'api';
+        const remoteRerank = models?.rerank_provider === 'api';
+        find('providers').textContent = models ? [
+            `向量化 · ${remote ? 'API' : '本地'} ${models.embedding}`,
+            models.embedding_available ? '' : remote ? '缺少向量 API 密钥' : '需完整本地环境和向量权重，或应用阿里云预设。',
+            remote ? '文档片段和向量检索内容将发送给向量服务。' : '',
+            remoteRerank ? '启用重排后，查询与候选父块将发送给重排服务。' : '',
+        ].filter(Boolean).join(' ') : '';
+        el.kind.options[0].textContent = remote ? '模型稀疏向量' : 'BGE-M3';
+        el.kind.options[0].disabled = denseOnly;
+        if (initial || denseOnly) el.kind.value = models?.index_mode ?? 'dense_sparse';
+        for (const option of el.hybrid_mode.options) {
+            option.disabled = denseOnly && option.value.includes('sparse');
+        }
+        if (initial || saved.hybrid_mode !== info.retrieval.hybrid_mode) el.hybrid_mode.value = info.retrieval.hybrid_mode;
+        if (denseOnly && el.hybrid_mode.value.includes('sparse')) {
+            el.hybrid_mode.value = 'dense_bm25';
+            find('providers').textContent += ' 原检索方式不兼容，请保存新的检索参数。';
+        }
+        if (initial || !info.rerank_available || saved.rerank_enabled !== info.retrieval.rerank_enabled) {
+            el.rerank_enabled.checked = info.retrieval.rerank_enabled;
+        }
+        el.rerank_enabled.disabled = !info.rerank_available && !info.retrieval.rerank_enabled;
+        find('model').textContent = remoteRerank
+            ? `API · ${models.rerank}${info.rerank_available ? '' : '（缺少密钥）'}`
+            : info.rerank_available ? '本地' : '需完整本地环境和重排权重，或切换到 API';
+    }
     form.onsubmit = event => event.preventDefault();
     find('connect').onclick = connect;
     find('inspect').onclick = inspect;
