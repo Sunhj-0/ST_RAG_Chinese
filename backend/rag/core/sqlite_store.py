@@ -16,19 +16,30 @@ from rag.core.embedding_provider import sparse_rows
 from rag.core.vector_store import COLLECTION_PATTERN, BaseStore
 
 SCHEMA = """
-PRAGMA user_version=1;
+PRAGMA user_version={version};
 CREATE TABLE collection(name TEXT PRIMARY KEY, kind TEXT, metadata TEXT, progress INTEGER, dim INTEGER, bm25 INTEGER);
 CREATE TABLE chunks(
     rowid INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, text TEXT NOT NULL, parent_id TEXT NOT NULL, parent_content TEXT NOT NULL,
-    source TEXT NOT NULL, timestamp TEXT NOT NULL, progress REAL CHECK(progress BETWEEN 0 AND 1),
+    source TEXT NOT NULL, timestamp TEXT NOT NULL, {position},
     dense BLOB NOT NULL, length INTEGER NOT NULL
 );
-CREATE INDEX positions ON chunks(progress,id);
+{position_index}
 CREATE TABLE postings(token NOT NULL, chunk INTEGER NOT NULL, weight REAL NOT NULL,
                       PRIMARY KEY(token,chunk)) WITHOUT ROWID;
 CREATE INDEX by_chunk ON postings(chunk);
 CREATE TABLE cache(id INTEGER PRIMARY KEY, payload BLOB NOT NULL, signature BLOB NOT NULL);
 """
+
+DOCUMENT_SCHEMA = SCHEMA.format(
+    version=1,
+    position="progress REAL CHECK(progress BETWEEN 0 AND 1)",
+    position_index="CREATE INDEX positions ON chunks(progress,id);",
+)
+CHAT_SCHEMA = SCHEMA.format(
+    version=2,
+    position="start_floor INTEGER NOT NULL CHECK(start_floor>=0), end_floor INTEGER NOT NULL CHECK(end_floor>=start_floor)",
+    position_index="",
+)
 
 
 def folder(config):
@@ -63,7 +74,8 @@ def _connect(path, writable=False):
 
 
 def _info(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (1, 2):
         raise ValueError("不支持的 SQLite 集合版本")
     row = db.execute("SELECT name,kind,metadata,progress,dim,bm25 FROM collection").fetchone()
     if (
@@ -75,6 +87,8 @@ def _info(db):
     ):
         raise ValueError("SQLite 集合信息或索引无效")
     _, meta = read_metadata(None, {"description": row["metadata"]}, row["dim"], bool(row["bm25"]))
+    if (version == 2) != bool(meta.chat_id) or (meta.chat_id and row["progress"]):
+        raise ValueError("聊天标识与集合版本或进度字段不符")
     return row["name"], row["kind"], meta, bool(row["progress"])
 
 
@@ -163,8 +177,9 @@ class SQLiteStore(BaseStore):
         incoming=None,
         export=False,
         staging=None,
+        chat_id=None,
     ):
-        super().__init__(name, mode, None, create, config=config)
+        super().__init__(name, mode, None, create, config=config, chat_id=chat_id)
         path = staging or collection_path(config, name)
         new = create and not update
         if new:
@@ -172,13 +187,14 @@ class SQLiteStore(BaseStore):
                 raise ValueError("目标集合或文件已存在，不允许覆盖")
             if incoming:
                 self.index, self.metadata, self.has_progress = incoming
+                self.chat_id = self.metadata.chat_id
             else:
                 self.metadata = self._new_metadata()
             path.touch(exist_ok=False)
         try:
-            self.client = db = _connect(path, writable=not export)
+            self.client = db = _connect(path, writable=not export and (create or not chat_id))
             if new:
-                db.executescript(SCHEMA)
+                db.executescript(CHAT_SCHEMA if self.chat_id else DOCUMENT_SCHEMA)
                 db.execute(
                     "INSERT INTO collection VALUES (?,?,?,?,?,?)",
                     (
@@ -194,10 +210,13 @@ class SQLiteStore(BaseStore):
             actual, self.index, self.metadata, self.has_progress = _info(db)
             if actual != name:
                 raise ValueError("SQLite 集合名称不符")
+            if export:
+                self.chat_id = self.metadata.chat_id
             self.bm25 = self.metadata.retrieval.sparse_type == "bm25"
             self.dim = self.metadata.embedding.dimensions
             self.mode = adapt_mode(self.mode, self.bm25)
-            if update and not self.has_progress:
+            self._check_chat(self.metadata)
+            if update and not self.has_progress and not self.chat_id:
                 raise ValueError("旧集合缺少进度字段，请使用新名称重新入库")
             if not new and not export and (update or self.mode != "bm25"):
                 self._use_metadata(self.metadata)
@@ -211,6 +230,9 @@ class SQLiteStore(BaseStore):
     def write_rows(self, rows):
         if not self.writable:
             raise ValueError("检索连接不允许写入集合")
+        columns = ("start_floor", "end_floor") if self.chat_id else ("progress",)
+        slots = ",".join("?" for _ in columns)
+        positions = ",".join(f"{col}=excluded.{col}" for col in columns)
         with self.client as db:
             db.execute("DELETE FROM cache")
             for row in rows:
@@ -219,15 +241,14 @@ class SQLiteStore(BaseStore):
                     raise ValueError("稠密向量维度或数值无效")
                 terms = _tokens(row["text"]) if self.bm25 else row["sparse_vector"]
                 length = sum(terms.values()) if self.bm25 else 0
-                position = row["progress"] if self.has_progress else None
-                if self.has_progress and (position is None or not 0 <= position <= 1):
+                if self.has_progress and (row["progress"] is None or not 0 <= row["progress"] <= 1):
                     raise ValueError("子块进度无效")
                 chunk = db.execute(
-                    """
-                    INSERT INTO chunks VALUES (NULL,?,?,?,?,?,?,?,?,?)
+                    f"""
+                    INSERT INTO chunks VALUES (NULL,?,?,?,?,?,?,{slots},?,?)
                     ON CONFLICT(id) DO UPDATE SET text=excluded.text, parent_id=excluded.parent_id,
                     parent_content=excluded.parent_content, source=excluded.source, timestamp=excluded.timestamp,
-                    progress=excluded.progress, dense=excluded.dense, length=excluded.length RETURNING rowid
+                    {positions}, dense=excluded.dense, length=excluded.length RETURNING rowid
                 """,
                     (
                         row["id"],
@@ -236,7 +257,7 @@ class SQLiteStore(BaseStore):
                         row["parent_content"],
                         row["source"],
                         row["timestamp"],
-                        position,
+                        *(row.get(col) for col in columns),
                         dense.tobytes(),
                         length,
                     ),
@@ -250,6 +271,27 @@ class SQLiteStore(BaseStore):
     def flush(self):
         sqlite_index.build(self.client, self.config.root, self.index, self.dim)
 
+    def chat_rows(self):
+        if not self.chat_id:
+            raise ValueError("当前集合不属于聊天记录")
+        return dict(self.client.execute("SELECT id,parent_id FROM chunks"))
+
+    def delete_chat_rows(self, ids):
+        self._require_chat_write()
+        with self.client as db:
+            db.execute("DELETE FROM cache")
+            # FAISS 的第 i 个向量对应 rowid=i+1。用末行补洞，倒排表随同行号一起移动。
+            last = db.execute("SELECT coalesce(max(rowid),0) FROM chunks").fetchone()[0]
+            for key in ids:
+                row = db.execute("DELETE FROM chunks WHERE id=? RETURNING rowid", (key,)).fetchone()
+                if row is None:
+                    continue
+                db.execute("DELETE FROM postings WHERE chunk=?", (row[0],))
+                if row[0] != last:
+                    db.execute("UPDATE chunks SET rowid=? WHERE rowid=?", (row[0], last))
+                    db.execute("UPDATE postings SET chunk=? WHERE chunk=?", (row[0], last))
+                last -= 1
+
     def parent_ids(self, ids):
         marks = ",".join("?" for _ in ids)
         return self.client.execute(f"SELECT id,parent_id FROM chunks WHERE id IN ({marks})", ids)
@@ -261,7 +303,7 @@ class SQLiteStore(BaseStore):
             chunk = row.pop("rowid")
             row.pop("length")
             if not self.has_progress:
-                row.pop("progress")
+                row.pop("progress", None)
             row["dense_vector"] = np.frombuffer(row.pop("dense"), dtype="<f4")
             if not self.bm25:
                 row["sparse_vector"] = dict(
@@ -298,15 +340,16 @@ class SQLiteStore(BaseStore):
                 db.execute(
                     "UPDATE query_terms SET df=(SELECT count(*) FROM postings WHERE token=query_terms.token)"
                 )
+            condition = "WHERE c.progress BETWEEN ? AND ?" if self.has_progress else ""
             return dict(
                 db.execute(
                     f"""
                 SELECT p.chunk,sum({score}) AS score FROM query_terms q
                 JOIN postings p ON p.token=q.token JOIN chunks c ON c.rowid=p.chunk
-                WHERE coalesce(c.progress,0) BETWEEN ? AND ?
+                {condition}
                 GROUP BY p.chunk ORDER BY score DESC,p.chunk LIMIT ?
             """,
-                    (lower, upper, k),
+                    (lower, upper, k) if self.has_progress else (k,),
                 )
             )
 
@@ -315,7 +358,15 @@ class SQLiteStore(BaseStore):
         if self.mode.startswith("dense"):
             limit = k if self.mode == "dense" else self.config.DENSE_K or k
             dense = sqlite_index.search(
-                self.client, self.config, self.index, self.dim, vectors["dense"], limit, lower, upper
+                self.client,
+                self.config,
+                self.index,
+                self.dim,
+                vectors["dense"],
+                limit,
+                lower,
+                upper,
+                persist=not self.chat_id or self.writable,
             )
         if self.mode != "dense":
             limit = k if self.mode in ("sparse", "bm25") else self.config.SPARSE_K or k
@@ -325,7 +376,9 @@ class SQLiteStore(BaseStore):
             ids = _fuse(dense, sparse, self.bm25, self.config, k)
         else:
             ids = list(dense or sparse)
-        fields = "parent_id,parent_content,timestamp,progress"
+        fields = "parent_id,parent_content,timestamp," + (
+            "start_floor,end_floor" if self.chat_id else "progress"
+        )
         return [
             {
                 "entity": dict(

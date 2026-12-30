@@ -369,12 +369,22 @@
 #ci-menu textarea { display: block; width: 100%; resize: vertical; margin: 4px 0 10px; }
 #ci-menu [hidden] { display: none !important; }
 #ci-menu #ci-catalog summary { overflow-wrap: anywhere; }
-#ci-menu #ci-catalog small { display: block; margin: 4px 0; overflow-wrap: anywhere; }
+#ci-menu :is(#ci-catalog, #ci-memory, #ci-chat-inputs, #ci-file-inputs) small {
+    display: block;
+    margin: 4px 0;
+    overflow-wrap: anywhere;
+}
+#ci-menu :is(#ci-memory-status, #ci-memory-notice, #ci-chat-notice):not(:empty) {
+    display: block;
+    margin: 8px 0;
+    color: var(--ci-accent);
+}
+#ci-menu [name=indexSource] { margin-bottom: 8px; }
 #ci-menu #ci-catalog option:disabled { color: GrayText; }
-#ci-menu #ci-catalog button { margin-top: 4px; }
-#ci-menu #ci-catalog select { padding: 4px; height: auto; margin-bottom: 6px; }
-#ci-menu #ci-catalog option { padding: 6px; }
-#ci-menu #ci-catalog option:checked { background: var(--ci-accent); color: var(--ci-bg); }
+#ci-menu :is(#ci-catalog, #ci-memory-catalog) button { margin-top: 4px; }
+#ci-menu :is(#ci-catalog, #ci-memory-catalog) select { padding: 4px; height: auto; margin-bottom: 6px; }
+#ci-menu :is(#ci-catalog, #ci-memory-catalog) option { padding: 6px; }
+#ci-menu :is(#ci-catalog, #ci-memory-catalog) option:checked { background: var(--ci-accent); color: var(--ci-bg); }
 #ci-menu #ci-description:empty, #ci-menu #ci-destination-info:empty { display: none; }
 #ci-menu :is(#ci-description, #ci-destination-info):not(:empty) {
     display: block;
@@ -387,7 +397,7 @@
 }
 #ci-menu #ci-description { margin-top: 8px; }
 #ci-menu #ci-metadata { color: var(--ci-accent); margin-bottom: 8px; }
-#ci-menu #ci-delete { margin-top: 8px; color: #f08080; }
+#ci-menu :is(#ci-delete, #ci-memory-delete) { margin-top: 8px; color: #f08080; }
 #ci-menu #ci-inputs { margin: 0; border: 0; }
 #ci-menu .ci-files { margin: 0 0 8px; border-bottom: 0; }
 #ci-menu .ci-files summary { font-weight: 500; }
@@ -398,7 +408,7 @@
 #ci-menu .ci-file-list input { flex: none; }
 #ci-menu .ci-file-list label:has(:checked) { background: rgb(122 162 247 / 12%); }
 #ci-menu .ci-track { position: relative; height: 32px; }
-#ci-menu #ci-preview {
+#ci-menu .ci-preview {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
     gap: 8px;
@@ -407,10 +417,10 @@
     font-size: .92em;
     overflow-wrap: anywhere;
 }
-#ci-preview section { padding: 8px; border: 1px solid var(--ci-border); border-radius: 6px; }
-#ci-preview strong { color: var(--ci-accent); }
-#ci-preview section div { white-space: pre-wrap; margin: 4px 0; color: var(--ci-fg); }
-#ci-menu #ci-preview button { padding: 3px 8px; font-size: .92em; }
+#ci-menu .ci-preview section { padding: 8px; border: 1px solid var(--ci-border); border-radius: 6px; }
+#ci-menu .ci-preview strong { color: var(--ci-accent); }
+#ci-menu .ci-preview section div { white-space: pre-wrap; margin: 4px 0; color: var(--ci-fg); }
+#ci-menu .ci-preview button { padding: 3px 8px; font-size: .92em; }
 #ci-menu .ci-track::before {
     content: "";
     position: absolute;

@@ -1,6 +1,7 @@
 {
     "display_name": "ST_RAG_Chinese",
-    "loading_order": 100,
+    "loading_order": 99,
+    "generate_interceptor": "stRagChatMemory",
     "js": "frontend/index.js",
     "css": "frontend/style.css",
     "author": "ST_RAG_Chinese",

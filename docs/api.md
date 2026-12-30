@@ -6,7 +6,7 @@
 
 | 请求 | 行为 |
 | --- | --- |
-| `GET /api/config` | 返回 `storage_types`、`retrieval`、`device`、`rerank_available`、`models`。状态检查不发起计费请求 |
+| `GET /api/config` | 返回 `storage_types`、`retrieval`、`device`、`rerank_available`、`models`。`chat_memory: true` 表示支持聊天记忆。状态检查不发起计费请求 |
 | `PUT /api/config?scope=all` | 提交上次读取的完整 `retrieval` 对象，可修改后再提交。返回更新后的配置 |
 | `PUT /api/models` | 写入模型来源、模型名和维度。只允许本机管理 |
 | `PUT /api/model-keys/{scope}` | 用 `text/plain` 提交密钥原文，保存或替换指定用途的密钥 |
@@ -108,6 +108,20 @@
 后端按集合解析模型，不接受客户端指定向量服务。保存的 `hybrid_mode` 与集合兼容时直接使用，否则仅本次请求采用集合的 `mode`。实际执行 `bm25` 时跳过向量接口。重排仍按全局设置执行。
 
 `POST /api/progress-preview` 使用相同请求去掉 `query`。返回 `left`、`right` 两个子块，各含 `text` 和 `progress`。空范围两端均为 null，只有一个命中时两端相同。
+
+## 聊天记忆
+
+`POST /api/chat-memory` 需要 `X-ST-RAG: index`。请求示例
+
+```json
+{"storage":"sqlite","chat_id":"example","action":"recall","chunk_size":1,"overlap":0,
+ "messages":[{"floor":0,"role":"assistant","name":"小明","text":"湖边见。"}],
+ "query":"去哪里？","search":{"retrieval_k":10,"candidate_m":5}}
+```
+
+- `messages` 必须是窗口外**全部**有效消息，原楼层从 0 起严格递增，角色为 `user` 或 `assistant`。每块 1–100 条，重叠数从 0 到块大小减 1。`search` 可覆盖检索参数及重排开关，仅本次生效。
+- `sync` 只同步，`recall` 同步后查询，二者会移除已失效的切块，空数组会清空已有切块。`preview` 只读，排除未同步的内容。查询最多 4096 字，留空跳过查询。
+- 响应示例为 `{"collection":"chat_…","chunks":1,"updated":1,"items":[{"start_floor":0,"end_floor":0}]}`。分别返回集合名、有效父块数、写入子块数和按相关性排序的闭区间。集合列表用 `kind: "chat"` 和 `chat_id` 摘要标识，跨库只能同名复制。
 
 ## 错误
 

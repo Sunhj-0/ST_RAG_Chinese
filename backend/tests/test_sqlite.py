@@ -107,6 +107,42 @@ class SQLiteTest(unittest.TestCase):
             self.assertEqual(len(hits), 5)
             self.assertTrue(all(0.1 <= h.metadata["progress"] <= 0.104 for h in hits))
 
+    def test_chat_compaction_keeps_dense_and_sparse_ids_in_sync(self):
+        from rag.core import migration
+
+        identity = "a" * 64
+        name = "chat_" + identity
+        for i, doc in enumerate(self.docs):
+            doc.metadata.pop("progress")
+            doc.metadata.update(start_floor=i * 2, end_floor=i * 2 + 1, duplicate_id=f"c{i}")
+        with closing(
+            SQLiteStore(self.cfg, name, create=True, mode="dense_sparse", chat_id=identity)
+        ) as store:
+            store.add_documents(self.docs)
+            store.flush()
+            store.delete_chat_rows(["c0", "missing"])
+            self.assertEqual(store.chat_rows(), {"c1": "1", "c2": "2"})
+            self.assertEqual(store.client.execute("SELECT count(*) FROM cache").fetchone()[0], 0)
+            rows = list(store.export_rows())
+            self.assertEqual(rows[0]["id"], "c2")
+            self.assertNotIn("progress", rows[0])
+            self.assertNotEqual(migration._digest(rows[0]), migration._digest(rows[0] | {"end_floor": 8}))
+
+        path = collection_path(self.cfg, name)
+        before = path.read_bytes()
+        for mode in ("dense", "sparse", "dense_sparse"):
+            with closing(SQLiteStore(self.cfg, name, mode=mode, chat_id=identity)) as reader:
+                result = reader.hybrid_search_with_rerank("湖边")
+                self.assertEqual(result[0].page_content, "湖边小屋")
+                self.assertEqual(result[0].metadata["start_floor"], 4)
+                self.assertEqual(result[0].metadata["end_floor"], 5)
+                with self.assertRaises(ValueError):
+                    reader.delete_chat_rows(["c1"])
+        for wrong in (None, "b" * 64):
+            with self.assertRaisesRegex(ValueError, "聊天标识"):
+                SQLiteStore(self.cfg, name, chat_id=wrong, create=True, update=True)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_bm25_no_model_and_update_rollback(self):
         self.write()
         self.encoder.reset_mock()

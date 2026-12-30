@@ -9,7 +9,8 @@ const { port, name } = Object.fromEntries(new URLSearchParams(location.search));
 const handlers = {};
 const chat = [{ is_user: true, mes: '湖边' }];
 window.SillyTavern = { getContext: () => ({
-    chat, eventTypes: { APP_READY: 'ready', CHAT_COMPLETION_PROMPT_READY: 'chat' },
+    chat, chatId: name, mainApi: 'openai',
+    eventTypes: { APP_READY: 'ready', CHAT_COMPLETION_PROMPT_READY: 'chat', MESSAGE_SENT: 'sent' },
     eventSource: { on(type, callback) { handlers[type] = callback; } },
 }) };
 const node = id => document.getElementById('ci-' + id);
@@ -35,6 +36,43 @@ async function run() {
     if (el.model_secret.value || JSON.stringify(localStorage).includes('synthetic-key')) throw Error('密钥残留');
     if (el.kind.value !== 'dense_bm25' || el.rerank_enabled.disabled) throw Error('预设未生效');
     window.confirm = () => true;
+    // 验证真正的表单字段、独立聊天集合、手动同步与生成拦截器。
+    chat.unshift({ is_user: false, name: '小明', mes: '湖边散步' },
+        { is_user: true, mes: '早上好' }, { is_user: false, mes: '好'.repeat(110) });
+    handlers.sent();
+    node('memory').open = true;
+    const toggle = node('memory_history').querySelector('button');
+    if (toggle?.getAttribute('aria-expanded') !== 'false') throw Error('最近消息未折叠');
+    toggle.click();
+    if (!node('memory_history').textContent.includes('好'.repeat(110))) throw Error('最近消息未展开');
+    el.memory_keep.value = '2';
+    el.memory_keep.onchange();
+    el.indexSource.value = 'chat';
+    el.indexSource.onchange();
+    await node('index').onclick();
+    if (!node('progress').textContent.includes('聊天同步完成') || el.memory_collection.options.length !== 1 ||
+        el.collection.options.length) throw Error('聊天集合隔离失败 ' + node('progress').textContent);
+    el.memory_enabled.click();
+    const copy = structuredClone(chat);
+    let stopped = false;
+    await window.stRagChatMemory(copy, 4096, () => { stopped = true; }, 'normal');
+    const turn = { chat: copy.map(m => ({ role: m.is_user ? 'user' : 'assistant', content: m.mes })) };
+    await handlers.chat(turn);
+    if (stopped || chat.length !== 4 || copy.length !== 3 || !turn.chat.at(-2).content.includes('#0 小明：湖边散步')) {
+        throw Error('聊天记忆裁剪或注入失败');
+    }
+    node('inspect').click();
+    if (!node('body').textContent.includes('#0 小明：湖边散步')) throw Error('未显示最近生成');
+    node('refresh').click();
+    await wait(() => !node('refresh').disabled, '刷新记忆预览');
+    if (!node('footer').textContent.includes('聊天记忆预览') || node('actual').hidden ||
+        !node('body').textContent.includes('#0 小明：湖边散步')) throw Error('记忆预览缺失');
+    node('actual').click();
+    if (!node('footer').textContent.includes('CHAT_COMPLETION_PROMPT_READY')) throw Error('未恢复真实请求');
+    node('back').click();
+    el.memory_enabled.click();
+    el.indexSource.value = 'files';
+    el.indexSource.onchange();
     const files = new DataTransfer();
     files.items.add(new File(['湖边散步'], 'a.txt'));
     files.items.add(new File(['# 山顶日出'], 'b.md'));

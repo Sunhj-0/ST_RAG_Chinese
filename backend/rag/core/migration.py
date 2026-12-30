@@ -27,6 +27,8 @@ def _milvus_rows(client, name, spec):
     fields = ["id", "text", "parent_id", "parent_content", "source", "timestamp", "dense_vector"]
     if progress:
         fields.append("progress")
+    if meta.chat_id:
+        fields.extend(["start_floor", "end_floor"])
     if meta.retrieval.sparse_type == "model":
         fields.append("sparse_vector")
     client.load_collection(name)
@@ -49,7 +51,18 @@ def _milvus_rows(client, name, spec):
 
 def _digest(row):
     fields = [
-        row.get(k) for k in ("id", "text", "parent_id", "parent_content", "source", "timestamp", "progress")
+        row.get(k)
+        for k in (
+            "id",
+            "text",
+            "parent_id",
+            "parent_content",
+            "source",
+            "timestamp",
+            "progress",
+            "start_floor",
+            "end_floor",
+        )
     ]
     digest = hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode())
     digest.update(np.asarray(row["dense_vector"], dtype="<f4").tobytes())
@@ -86,6 +99,8 @@ def migrate(config, storage, name, target, report):
     with closing(database_client()) as client:
         if storage == "milvus":
             spec = _spec(config, client, name)
+            if spec[1].chat_id and target != name:
+                raise ValueError("聊天集合由会话自动绑定，只能同名复制")
             path = collection_path(config, target)
             if path.exists():
                 raise ValueError("SQLite 目标已存在，请更换名称")
@@ -104,6 +119,8 @@ def migrate(config, storage, name, target, report):
             if client.has_collection(target):
                 raise ValueError("Milvus 目标已存在，请更换名称")
             with closing(SQLiteStore(config, name, export=True)) as source:
+                if source.chat_id and target != name:
+                    raise ValueError("聊天集合由会话自动绑定，只能同名复制")
                 spec = source.index, source.metadata, source.has_progress
                 stage = "strag_copy_" + uuid4().hex
                 create_milvus_collection(client, stage, *spec)

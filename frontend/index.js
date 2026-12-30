@@ -19,7 +19,13 @@
  */
 
 import { collectSources, splitSources, editSource } from './sources.js';
-import { mountMenu, injectRecall } from './rag.js';
+import { mountMenu, injectRecall, getConnection, refreshHistory } from './rag.js';
+import { createMemoryController, previewMemory } from './chat-memory.js';
+import { chatIdentity } from './chat-history.js';
+
+const memory = createMemoryController(notify);
+globalThis.stRagChatMemory = memory.intercept;
+let previewController;
 
 let activeEntries = [];
 const EXTENSION_NAME = 'context-inspector';
@@ -226,7 +232,22 @@ async function refresh() {
     const previousDry = state.dry;
     state.dry = null;
 
+    const controller = previewController = new AbortController();
     try {
+        const target = getConnection();
+        if (target.memory.enabled) {
+            const context = SillyTavern.getContext();
+            const identity = chatIdentity(context);
+            const draft = document.querySelector('#send_textarea')?.value;
+            const data = await previewMemory(context, draft, target, controller.signal);
+            controller.signal.throwIfAborted();
+            await injectRecall(data, context, draft, notify, true);
+            controller.signal.throwIfAborted();
+            if (target === getConnection() && identity === chatIdentity(SillyTavern.getContext())) {
+                capture('聊天记忆预览（仅含聊天和已入库的召回内容，不含角色卡、世界书与预设）', [data]);
+            }
+            return;
+        }
         if (typeof ctx.generate !== 'function') {
             throw new Error('当前 SillyTavern 版本没有暴露 generate() 接口');
         }
@@ -251,10 +272,12 @@ async function refresh() {
             }
         }
     } catch (error) {
+        if (controller.signal.aborted) return;
         state.dry = previousDry;
         state.error = `抓取失败：${error?.message ?? error}`;
         console.warn(`[${EXTENSION_NAME}] 干跑抓取失败`, error);
     } finally {
+        previewController = null;
         state.busy = false;
         setBusy(false);
         render();
@@ -289,6 +312,7 @@ function injectUi() {
                 <button id="ci-refresh" type="button" title="重新组装上下文，启用召回后可能调用模型 API">
                     <i class="fa-solid fa-rotate"></i> <span>重新抓取</span>
                 </button>
+                <button id="ci-actual" type="button" hidden>最近生成</button>
                 <button id="ci-copy" type="button" title="复制全部内容">
                     <i class="fa-solid fa-copy"></i> <span>复制</span>
                 </button>
@@ -311,12 +335,14 @@ function injectUi() {
     dom.body = root.querySelector('#ci-body');
     dom.footer = root.querySelector('#ci-footer');
     dom.refreshBtn = root.querySelector('#ci-refresh');
+    dom.actualBtn = root.querySelector('#ci-actual');
     dom.copyBtn = root.querySelector('#ci-copy');
     dom.rawToggle = root.querySelector('#ci-raw');
     dom.closeBtn = root.querySelector('#ci-close');
 
     let firstOpen = true;
     const connect = mountMenu(root.querySelector('#ci-menu'), openPanel, () => {
+        previewController?.abort();
         state.dry = state.real = null;
     });
     function showMenu() {
@@ -334,6 +360,11 @@ function injectUi() {
     dom.fab.addEventListener('click', () => (state.open ? closePanel() : showMenu()));
     dom.closeBtn.addEventListener('click', closePanel);
     dom.refreshBtn.addEventListener('click', () => void refresh());
+    dom.actualBtn.onclick = () => {
+        state.dry = null;
+        state.error = '';
+        render();
+    };
     dom.copyBtn.addEventListener('click', () => void copyAll());
     dom.rawToggle.addEventListener('change', () => {
         state.showRaw = dom.rawToggle.checked;
@@ -372,7 +403,7 @@ function openPanel() {
     const isFresh = snapshot && Date.now() - snapshot.at < AUTO_REFRESH_MAX_AGE_MS;
 
     render();
-    if (!isFresh) {
+    if (!isFresh && !(getConnection().memory.enabled && snapshot === state.real && snapshot)) {
         void refresh();
     }
 }
@@ -402,6 +433,7 @@ function render() {
         return;
     }
 
+    dom.actualBtn.hidden = !(state.real && state.dry && getSnapshot() === state.dry);
     renderMeta();
     renderBody();
     renderFooter();
@@ -755,8 +787,22 @@ function bindEvents() {
     }
 
     if (types.GENERATION_STARTED) {
-        events.on(types.GENERATION_STARTED, () => { activeEntries = []; });
+        events.on(types.GENERATION_STARTED, (_type, _options, dryRun) => {
+            if (!dryRun) {
+                memory.reset();
+                previewController?.abort();
+            }
+            activeEntries = [];
+        });
     }
+    for (const name of ['GENERATION_STOPPED', 'GENERATION_ENDED']) {
+        if (types[name]) events.on(types[name], memory.reset);
+    }
+    for (const name of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED',
+        'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'CHARACTER_FIRST_MESSAGE_SELECTED']) {
+        if (types[name]) events.on(types[name], refreshHistory);
+    }
+    document.querySelector('#send_textarea')?.addEventListener?.('input', refreshHistory);
     if (types.WORLDINFO_SCAN_DONE) {
         events.on(types.WORLDINFO_SCAN_DONE, data => {
             activeEntries = Array.from(data?.activated?.entries?.values?.() ?? []);
@@ -772,18 +818,29 @@ function bindEvents() {
         events.on(types[name], async (...args) => {
             // SillyTavern 也会为提示词管理器自动干跑，避免后台计数时发送草稿或产生 API 费用。
             const dryRun = args[0]?.dryRun ?? (args[1] === true);
-            if (dryRun && !state.busy) return;
-            await injectRecall(args[0], SillyTavern.getContext(), document.querySelector('#send_textarea')?.value,
+            if (dryRun && (!state.busy || getConnection().memory.enabled)) return;
+            const context = SillyTavern.getContext();
+            // OpenAI 也会先生成一份随后丢弃的文本提示词，不能在这一步消耗本轮召回。
+            if (name === 'GENERATE_AFTER_COMBINE_PROMPTS' && context.mainApi === 'openai') return;
+            if (!dryRun) memory.inject(args[0], context);
+            await injectRecall(args[0], context, document.querySelector('#send_textarea')?.value,
                 notify, dryRun);
             capture(name, args);
         });
     }
     if (types.GENERATE_AFTER_DATA) {
-        events.on(types.GENERATE_AFTER_DATA, (...args) => capture('GENERATE_AFTER_DATA', args));
+        events.on(types.GENERATE_AFTER_DATA, (...args) => {
+            const dryRun = args[0]?.dryRun ?? (args[1] === true);
+            if (dryRun && (!state.busy || getConnection().memory.enabled)) return;
+            capture('GENERATE_AFTER_DATA', args);
+        });
     }
 
     if (types.CHAT_CHANGED) {
         events.on(types.CHAT_CHANGED, () => {
+            memory.reset();
+            previewController?.abort();
+            refreshHistory();
             activeEntries = [];
             state.dry = null;
             state.real = null;

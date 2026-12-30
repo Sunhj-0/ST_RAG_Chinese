@@ -176,8 +176,8 @@ test('没有明确集合时不发起召回，也不使用旧来源或预设', as
     assert.equal(fetch.mock.callCount(), 0);
 });
 
-async function menuFixture(t) {
-    let settings = { collection: 'missing', enabled: true };
+async function menuFixture(t, initial = { collection: 'missing', enabled: true }) {
+    let settings = initial;
     const answers = [];
     globalThis.location = { hostname: 'localhost' };
     globalThis.localStorage = {
@@ -200,7 +200,7 @@ async function menuFixture(t) {
         delete globalThis.confirm;
         delete globalThis.location;
     });
-    const { mountMenu } = await import('../frontend/rag.js?menu=' + encodeURIComponent(t.name));
+    const { mountMenu, refreshHistory, getConnection } = await import('../frontend/rag.js?menu=' + encodeURIComponent(t.name));
     const nodes = {};
     const node = name => nodes[name] ??= {
         value: '', style: {}, parentElement: { firstChild: {}, style: { setProperty() {} } },
@@ -215,11 +215,55 @@ async function menuFixture(t) {
     };
     node('kind').options = [{ value: 'dense_sparse' }, { value: 'dense_bm25' }];
     node('hybrid_mode').options = ['dense_sparse', 'sparse', 'bm25', 'dense_bm25', 'dense'].map(value => ({ value }));
+    node('memory_hybrid_mode').options = structuredClone(node('hybrid_mode').options);
     node('key_scope').options = ['shared', 'embedding', 'rerank'].map(value => ({ value }));
     node('key_scope').value = 'shared';
-    return { node, answers, get settings() { return settings; }, preview: () => preview(),
+    return { node, answers, refreshHistory, getConnection, get settings() { return settings; }, preview: () => preview(),
         connect: mountMenu(form, () => {}, () => {}) };
 }
+
+test('双份最近消息预览仅在本地显示，按整段 100 个字符折叠并随记录和聊天更新', async t => {
+    const text = '🌷'.repeat(120);
+    const context = { chatId: '甲', chat: [
+        { is_user: false, mes: '开场' }, { is_user: true, name: '我', mes: '早' },
+        { is_system: true, mes: '忽略' }, { is_user: false, name: '她', mes: text },
+        { is_user: true, mes: '本轮' },
+    ] };
+    globalThis.SillyTavern = { getContext: () => context };
+    t.after(() => { delete globalThis.SillyTavern; });
+    const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('预览不应发起请求'));
+    const menu = await menuFixture(t, { memory: { search: { ef: 321 } } });
+    const { node } = menu;
+    assert.equal(menu.getConnection().memory.search.ef, 321);
+    assert.equal(node('memory_candidate_m').value, 5);
+    assert.equal(node('#ci-history').hidden, true);
+    const [, content, toggle] = node('#ci-memory_history').options[0].children;
+    assert.equal(content.textContent, '我：早\n她：' + '🌷'.repeat(94) + '…');
+    toggle.onclick();
+    assert.equal(content.textContent, '我：早\n她：' + text);
+    toggle.onclick();
+    assert.equal(toggle.textContent, '展开全文');
+    node('queryMode').value = 'history';
+    node('queryMode').onchange();
+    assert.equal(node('#ci-history').hidden, false);
+    assert.match(node('#ci-history').options[0].children[1].textContent, /^助手：开场/);
+    node('historyCount').value = 1;
+    node('historyCount').onchange();
+    context.chat[3].mes = '<修改>';
+    menu.refreshHistory();
+    assert.equal(node('#ci-history').options[0].children[1].textContent, '她：<修改>');
+    assert.equal(node('#ci-memory_history').options[0].children[1].textContent, '我：早\n她：<修改>');
+    node('memory_queryMode').value = 'input';
+    node('memory_queryMode').onchange();
+    assert.equal(node('#ci-memory_history').hidden, true);
+    context.chatId = '乙';
+    context.chat = [];
+    menu.refreshHistory();
+    assert.match(node('#ci-history').options[0].children[1].textContent, /暂无/);
+    assert.equal(menu.settings.queryMode, 'history');
+    assert.equal(menu.settings.memory.queryMode, 'input');
+    assert.equal(fetch.mock.callCount(), 0);
+});
 
 test('展开集合栏重新读取实际列表，切换模式不换集合，同名写入需确认', async t => {
     const menu = await menuFixture(t);
@@ -386,6 +430,116 @@ function modelConfig() {
         },
     };
 }
+
+test('聊天单独同步窗口外消息，设置和集合与资料隔离，复制同名，切换存储暂停记忆', async t => {
+    const context = { chatId: '甲', chat: [
+        { is_user: false, mes: '开场' }, { is_system: true, mes: '隐藏' }, { is_user: true, mes: '旧问' },
+        { is_user: false, mes: '旧答' }, { is_user: true, mes: '近问' }, { is_user: false, mes: '近答' },
+        { is_user: true, mes: '本轮' },
+    ] };
+    const original = structuredClone(context);
+    globalThis.SillyTavern = { getContext: () => context };
+    t.after(() => { delete globalThis.SillyTavern; });
+    const config = { ...modelConfig(), storage_types: ['milvus', 'sqlite'], chat_memory: true, rerank_available: true };
+    const menu = await menuFixture(t, { storage: 'sqlite', collection: 'book' });
+    const { node, answers } = menu;
+    const requests = [];
+    const details = { book: { mode: 'dense_bm25' }, chat_abc: { kind: 'chat', mode: 'dense_bm25' } };
+    t.mock.method(globalThis, 'fetch', async (address, options) => {
+        const path = new URL(address).pathname;
+        if (options.method !== 'GET') requests.push({ path, body: JSON.parse(options.body), headers: options.headers });
+        if (path === '/api/config') return Response.json(config);
+        if (path === '/api/storage') return Response.json({ milvus: true });
+        if (path === '/api/collections') return Response.json({
+            database: 'strag', names: Object.keys(details), details, indexes: {},
+        });
+        if (path === '/api/chat-memory') return Response.json({ collection: 'chat_abc', chunks: 2, updated: 2, items: [] });
+        return Response.json({ state: 'idle' });
+    });
+    await menu.connect();
+    assert.deepEqual(node('collection').options.map(o => o.value), ['book']);
+    assert.deepEqual(node('memory_collection').options.map(o => o.value), ['chat_abc']);
+    assert.equal(node('memory_enabled').checked, false);
+    assert.equal(node('memory_keep').value, 10);
+    assert.equal(node('memory_historyCount').value, 2);
+    assert.equal(node('memory_chunk_size').value, 1);
+    assert.equal(node('memory_overlap').value, 0);
+    assert.equal(node('memory_budget').value, 2400);
+    const sparseOption = node('memory_hybrid_mode').options.find(o => o.value === 'dense_sparse');
+    assert.equal(sparseOption.disabled, true);
+    config.models.embedding_provider = 'local';
+    config.models.index_mode = 'dense_sparse';
+    await menu.connect();
+    assert.equal(sparseOption.disabled, false);
+    assert.equal(node('memory_hybrid_mode').value, 'dense_bm25');
+    node('memory_enabled').checked = true;
+    node('memory_enabled').onchange();
+    function change(key, value) {
+        node(key).value = value;
+        return node(key).onchange();
+    }
+    change('memory_keep', 2);
+    change('memory_candidate_m', 12);
+    change('memory_retrieval_k', 9);
+    assert.equal(node('memory_retrieval_k').value, 12);
+    change('memory_budget', 123);
+    change('memory_hybrid_mode', 'bm25');
+    node('memory_rerank_enabled').checked = true;
+    node('memory_rerank_enabled').onchange();
+    assert.equal(menu.settings.memory.search.rerank_enabled, true);
+    assert.equal(menu.settings.memory.search.hybrid_mode, 'bm25');
+    assert.equal(menu.settings.memory.search.candidate_m, 12);
+    assert.equal(menu.settings.memory.budget, 123);
+    assert.equal(menu.settings.budget, 2400);
+    assert.equal(node('hybrid_mode').value, 'dense_bm25');
+    assert.equal(node('rerank_enabled').checked, false);
+    assert.equal(menu.settings.memory.enabled, true);
+    assert.equal(menu.settings.enabled, false);
+    node('#ci-picker').files = [new File(['文件'], 'book.txt')];
+    node('#ci-picker').onchange();
+    change('indexSource', 'chat');
+    assert.equal(node('#ci-file-inputs').hidden, true);
+    assert.equal(node('#ci-chat-inputs').hidden, false);
+    change('memory_chunk_size', 2);
+    change('memory_overlap', 2);
+    assert.equal(node('memory_overlap').value, 0);
+    change('memory_overlap', 1);
+    change('memory_chunk_size', 1);
+    assert.equal(node('memory_chunk_size').value, 2);
+    answers.push(false, true);
+    await node('#ci-index').onclick();
+    assert.equal(requests.length, 0);
+    await node('#ci-index').onclick();
+    assert.equal(requests.length, 1);
+    const { path, body, headers } = requests[0];
+    assert.equal(path, '/api/chat-memory');
+    assert.equal(headers['X-ST-RAG'], 'index');
+    assert.equal(body.action, 'sync');
+    assert.equal(body.storage, 'sqlite');
+    assert.equal(body.chunk_size, 2);
+    assert.equal(body.overlap, 1);
+    assert.equal(body.search.hybrid_mode, 'bm25');
+    assert.deepEqual(body.messages.map(m => m.floor), [0, 2, 3]);
+    assert.equal(body.query, undefined);
+    assert.doesNotMatch(JSON.stringify(menu.settings), /开场|旧问|本轮/);
+    assert.deepEqual(context, original);
+    assert.match(node('#ci-memory-status').textContent, /上次同步 2 块/);
+    assert.match(node('memory_collection').options[0].text, /^【当前聊天】/);
+    change('indexSource', 'files');
+    assert.equal(node('#ci-file-inputs').hidden, false);
+    node('destination').value = 'chat_abc';
+    await node('#ci-index').onclick();
+    assert.match(node('#ci-progress').textContent, /聊天集合不接受文档/);
+    change('memory_collection', 'chat_abc');
+    answers.push(true);
+    await node('#ci-memory-copy').onclick();
+    assert.deepEqual(requests[1].body, { storage: 'sqlite', collection: 'chat_abc', target: 'chat_abc', confirm: 'chat_abc' });
+    assert.equal(menu.settings.collection, 'book');
+    await change('storage', 'milvus');
+    assert.equal(menu.settings.memory.enabled, false);
+    assert.equal(node('memory_enabled').checked, false);
+    assert.equal(menu.settings.memory.keep, 2);
+});
 
 test('选择集合只改变有效模式，手动测试直接可用，更新沿用目标索引和向量配置', async t => {
     const { node, answers, connect } = await menuFixture(t);

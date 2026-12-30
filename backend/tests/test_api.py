@@ -56,7 +56,9 @@ class ApiTest(unittest.TestCase):
 
     def test_config(self):
         config = self.client.get("/api/config").json()
-        self.assertEqual(set(config), {"retrieval", "device", "rerank_available", "models", "storage_types"})
+        self.assertEqual(
+            set(config), {"retrieval", "device", "rerank_available", "models", "storage_types", "chat_memory"}
+        )
         self.assertEqual(config["models"]["embedding_provider"], "local")
         options = dict(config["retrieval"], retrieval_k=8, dense_weight=0.4, nprobe=12)
         self.assertEqual(self.client.put("/api/config", json=options).status_code, 200)

@@ -65,12 +65,13 @@ class Metadata(Record):
     version: Literal[2]
     embedding: Embedding
     retrieval: Retrieval
+    chat_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     def serialize(self):
         return self.model_dump_json(exclude_none=True)
 
 
-def build_metadata(config, dimensions, bm25, *, api, service_id=None):
+def build_metadata(config, dimensions, bm25, *, api, service_id=None, chat_id=None):
     if api:
         embedding = Embedding(
             provider=api.provider,
@@ -91,11 +92,13 @@ def build_metadata(config, dimensions, bm25, *, api, service_id=None):
         version=2,
         embedding=embedding,
         retrieval=Retrieval(sparse_type="bm25" if bm25 else "model", metric_type="IP"),
+        chat_id=chat_id,
     )
 
 
 def check_structure(schema, dense, sparse):
     fields = {f["name"]: f for f in schema["fields"]}
+    floors = {"start_floor", "end_floor"}
     if (
         not REQUIRED <= fields.keys()
         or schema.get("auto_id")
@@ -106,6 +109,10 @@ def check_structure(schema, dense, sparse):
             fields[key]["type"] != DataType.VARCHAR for key in REQUIRED - {"dense_vector", "sparse_vector"}
         )
         or ("progress" in fields and fields["progress"]["type"] != DataType.DOUBLE)
+        or (
+            floors.intersection(fields)
+            and ("progress" in fields or any(fields.get(k, {}).get("type") != DataType.INT64 for k in floors))
+        )
     ):
         raise ValueError("所选集合与本扩展的字段或主键不兼容")
     if (
@@ -128,12 +135,15 @@ def adapt_mode(mode, bm25):
 def read_metadata(config, schema, dimensions, bm25, *, confirm_local=False):
     tag = schema.get("description") or ""
     extra = (schema.get("properties") or {}).get(PROPERTY)
+    has_floors = any(f["name"] == "start_floor" for f in schema.get("fields", []))
     if extra is not None or tag.startswith("{"):
         try:
             raw = extra if extra is not None else tag
             data = Metadata.model_validate_json(raw)
         except ValidationError:
             raise ValueError("无法识别集合元数据，请检查格式与版本") from None
+        if "fields" in schema and bool(data.chat_id) != has_floors:
+            raise ValueError("聊天标识与消息楼层字段不匹配")
         emb = data.embedding
         if emb.provider == "local":
             if emb.model != LOCAL_MODEL or emb.service_id or emb.fingerprint:
@@ -150,6 +160,8 @@ def read_metadata(config, schema, dimensions, bm25, *, confirm_local=False):
         if emb.provider == "api" and not bm25:
             raise ValueError("兼容向量 API 与模型稀疏索引不兼容")
         return "v2", data
+    if has_floors:
+        raise ValueError("聊天集合缺少聊天标识")
     if tag == LOCAL_TAG or not tag:
         if dimensions != 1024:
             raise ValueError("历史集合维度不符合 BGE-M3，无法确认原模型")
@@ -186,6 +198,8 @@ def collection_info(config, schema, dense, sparse):
 
 
 def describe_embedding(config, info, data):
+    if data.chat_id:
+        info.update(kind="chat", chat_id=data.chat_id)
     emb = data.embedding
     status = emb.model_dump(include={"provider", "model", "service_id", "dimensions"})
     status.update(host=None, available=False)

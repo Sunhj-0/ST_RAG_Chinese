@@ -22,7 +22,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, Json
+from pydantic import BaseModel, ConfigDict, Field, Json, field_validator
 from pymilvus.exceptions import MilvusException
 
 from base import Config, logger
@@ -36,6 +36,7 @@ from model_settings import (
     require_local,
 )
 from rag.core import sqlite_store
+from rag.core.chat_memory import process_chat
 from rag.core.collection_metadata import collection_info, complete_metadata
 from rag.core.ingestion import ingest
 from rag.core.migration import migrate
@@ -118,10 +119,9 @@ operation = Lock()
 job = {"state": "idle", "done": 0, "total": 0, "message": "等待向量化"}
 
 
-class Retrieval(BaseModel):
+class SearchOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     hybrid_mode: Literal["dense_sparse", "dense_bm25", "dense", "sparse", "bm25"]
-    dense_index: Literal["FLAT", "IVF_FLAT", "HNSW"] = "IVF_FLAT"
     ef: int = Field(default=128, ge=1, le=32768)
     retrieval_k: int = Field(ge=1, le=100)
     candidate_m: int = Field(ge=1, le=100)
@@ -132,6 +132,10 @@ class Retrieval(BaseModel):
     nprobe: int = Field(ge=1, le=128)
     sparse_drop_ratio: float = Field(ge=0, lt=1)
     rerank_enabled: bool
+
+
+class Retrieval(SearchOptions):
+    dense_index: Literal["FLAT", "IVF_FLAT", "HNSW"] = "IVF_FLAT"
     chunk_strategy: Literal["auto", "recursive", "semantic"] = "auto"
     parent_chunk_size: int = Field(ge=1, le=16000)
     child_chunk_size: int = Field(ge=1, le=16000)
@@ -140,6 +144,45 @@ class Retrieval(BaseModel):
 
 Storage = Literal["milvus", "sqlite"]
 CollectionName = Annotated[str, Field(pattern=COLLECTION_PATTERN)]
+
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    floor: int = Field(ge=0, le=2**53 - 1)
+    name: str
+    role: Literal["user", "assistant"]
+    text: str = Field(pattern=r"\S")
+
+
+CHAT_DEFAULTS = SearchOptions(
+    hybrid_mode="dense_bm25",
+    retrieval_k=10,
+    candidate_m=5,
+    dense_k=0,
+    sparse_k=0,
+    dense_weight=0.7,
+    sparse_weight=0.3,
+    nprobe=16,
+    sparse_drop_ratio=0,
+    rerank_enabled=False,
+)
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    storage: Storage
+    chat_id: str = Field(pattern=r"\S")
+    action: Literal["sync", "recall", "preview"]
+    messages: list[ChatMessage]
+    chunk_size: int = Field(default=1, ge=1, le=100)
+    overlap: int = Field(default=0, ge=0, le=99)
+    query: str = Field(default="", max_length=4096)
+    search: SearchOptions = CHAT_DEFAULTS
+
+    @field_validator("search", mode="before")
+    @classmethod
+    def search_defaults(cls, value):
+        return CHAT_DEFAULTS.model_dump() | value if isinstance(value, dict) else value
 
 
 class IndexRequest(BaseModel):
@@ -199,6 +242,7 @@ def rerank_available():
 def settings():
     return {
         "storage_types": ["sqlite", "milvus"],
+        "chat_memory": True,
         "retrieval": {key: getattr(Config, key.upper()) for key in Retrieval.model_fields},
         "device": Config.DEVICE,
         "rerank_available": rerank_available(),
@@ -418,6 +462,21 @@ def recall(data: Query):
                 for d in docs
             ]
         }
+
+
+@app.post("/api/chat-memory")
+def chat_memory(data: ChatRequest, x_st_rag: Annotated[Literal["index"], Header()]):
+    # 同步及召回在同一次加锁中完成，避免其他请求在中间改写对应聊天或模型。
+    with exclusive():
+        try:
+            return process_chat(Config, data)
+        except ModelAPIError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("聊天记忆处理失败")
+            raise HTTPException(503, "聊天记忆处理失败，请检查模型和后端日志") from exc
 
 
 class CopyRequest(BaseModel):

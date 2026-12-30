@@ -2,6 +2,8 @@ import json
 import shutil
 import tempfile
 import unittest
+from contextlib import closing
+from copy import copy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -113,6 +115,38 @@ class CollectionTest(unittest.TestCase):
                         self.assertEqual(actual, requested)
                     else:
                         self.assertEqual(actual, "dense_bm25" if bm25 else "dense_sparse")
+
+    def test_chat_identity_even_for_bm25_and_request_search_options(self):
+        identity = "a" * 64
+        with self.assertRaisesRegex(ValueError, "聊天标识"):
+            vector_store.get_vector_store("book", mode="bm25", chat_id=identity)
+        self.db.has_collection.return_value = False
+        vector_store.get_vector_store("book", create=True, chat_id=identity).close()
+        schema = self.db.create_collection.call_args.kwargs["schema"].to_dict()
+        self.db.describe_collection.return_value = schema
+        self.db.has_collection.return_value = True
+        self.assertEqual(self.details()["kind"], "chat")
+        self.assertEqual(self.details()["chat_id"], identity)
+        self.assertFalse(self.details()["progress"])
+        for wrong in (None, "b" * 64):
+            with self.assertRaisesRegex(ValueError, "聊天标识"):
+                vector_store.get_vector_store("book", mode="bm25", chat_id=wrong)
+            with self.assertRaisesRegex(ValueError, "聊天标识"):
+                vector_store.get_vector_store("book", create=True, update=True, chat_id=wrong)
+        self.assertFalse(self.calls)
+        options = copy(self.cfg)
+        vars(options).update(DENSE_K=18, SPARSE_K=8, DENSE_WEIGHT=0.4, SPARSE_WEIGHT=0.6)
+        with closing(vector_store.get_vector_store("book", config=options, chat_id=identity)) as reader:
+            reader.hybrid_search_with_rerank("湖边")
+        params = self.db.hybrid_search.call_args.kwargs
+        self.assertEqual([request.limit for request in params["reqs"]], [18, 8])
+        self.assertEqual(params["ranker"].dict()["params"]["weights"], [0.4, 0.6])
+        self.assertEqual(params["consistency_level"], "Strong")
+        self.assertIn("start_floor", params["output_fields"])
+        self.assertNotIn("progress", params["output_fields"])
+        schema["fields"] = [f for f in schema["fields"] if f["name"] != "end_floor"]
+        with self.assertRaisesRegex(ValueError, "不兼容"):
+            vector_store.get_vector_store("book", mode="bm25", chat_id=identity)
 
     def test_ambiguous_old_service_refuses_to_choose_credentials(self):
         self.schema["description"] = metadata.API_PREFIX + metadata.fingerprint(self.cfg.EMBEDDING_API, 2)

@@ -32,7 +32,7 @@ def _matrix(rows, dim):
     return data.reshape(-1, dim)
 
 
-def build(db, root, kind, dim):
+def build(db, root, kind, dim, *, persist=True):
     count = db.execute("SELECT count(*) FROM chunks").fetchone()[0]
     # 固定 128 个聚类至少需要 128 条训练样本。小集合直接精确计算。
     if kind == "IVF_FLAT" and count >= 128:
@@ -43,10 +43,12 @@ def build(db, root, kind, dim):
         index.hnsw.efConstruction = 200
     else:
         index = faiss.IndexFlatIP(dim)
-    # rowid 从 1 连续递增。更新只改内容，永不删除单个子块。
+    # rowid 从 1 连续递增。删除聊天子块时由 SQLiteStore 补齐空位。
     cursor = db.execute("SELECT dense FROM chunks ORDER BY rowid")
     while rows := cursor.fetchmany(512):
         index.add(_matrix(rows, dim))
+    if not persist:
+        return index
     payload = faiss.serialize_index(index).data
     signature = _signature(_key(root), kind, dim, payload)
     with db:
@@ -60,18 +62,18 @@ def build(db, root, kind, dim):
     return index
 
 
-def _load(db, root, kind, dim):
+def _load(db, root, kind, dim, persist):
     row = db.execute("SELECT signature FROM cache WHERE id=0").fetchone()
-    if row:
+    if row and (persist or (root / "data" / "faiss.key").is_file()):
         payload = b"".join(r[0] for r in db.execute("SELECT payload FROM cache ORDER BY id"))
         if hmac.compare_digest(row[0], _signature(_key(root), kind, dim, payload)):
             index = faiss.deserialize_index(np.frombuffer(payload, dtype=np.uint8))
             if index.ntotal == db.execute("SELECT count(*) FROM chunks").fetchone()[0]:
                 return index
-    return build(db, root, kind, dim)
+    return build(db, root, kind, dim, persist=persist)
 
 
-def search(db, config, kind, dim, vector, k, lower, upper):
+def search(db, config, kind, dim, vector, k, lower, upper, *, persist=True):
     query = np.asarray(vector, dtype=np.float32).reshape(1, dim)
     allowed = None
     if lower != 0 or upper != 1:
@@ -84,7 +86,7 @@ def search(db, config, kind, dim, vector, k, lower, upper):
         )
         if not len(allowed):
             return {}
-    index = _load(db, config.root, kind, dim)
+    index = _load(db, config.root, kind, dim, persist)
     params = faiss.SearchParameters()
     if isinstance(index, faiss.IndexIVFFlat):
         params = faiss.SearchParametersIVF()
@@ -99,8 +101,10 @@ def search(db, config, kind, dim, vector, k, lower, upper):
     # 窄进度范围可能只命中少量近似邻居，按原始向量精确补查。
     expected = min(k, index.ntotal if allowed is None else len(allowed))
     if len(result) < expected:
-        rows = db.execute(
-            "SELECT rowid,dense FROM chunks WHERE coalesce(progress,0) BETWEEN ? AND ?", (lower, upper)
+        rows = (
+            db.execute("SELECT rowid,dense FROM chunks")
+            if allowed is None
+            else db.execute("SELECT rowid,dense FROM chunks WHERE progress BETWEEN ? AND ?", (lower, upper))
         )
         result = {}
         while batch := rows.fetchmany(512):

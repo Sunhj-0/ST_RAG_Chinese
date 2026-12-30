@@ -112,15 +112,21 @@ def validate_embedding_mode(mode, *, create=False):
         raise ValueError("未配置向量 API 密钥，请检查后端配置和环境变量")
 
 
-def get_vector_store(collection, *, storage="milvus", create=False, mode=None, update=False):
+def get_vector_store(
+    collection, *, storage="milvus", create=False, mode=None, update=False, chat_id=None, config=None
+):
     # 每次打开都复核集合身份和当前密钥，模型权重、HTTP 连接池仍独立缓存。
     if storage == "sqlite":
         from rag.core.sqlite_store import SQLiteStore
 
-        return SQLiteStore(Config, collection, mode=mode, create=create, update=update)
+        return SQLiteStore(
+            config or Config, collection, mode=mode, create=create, update=update, chat_id=chat_id
+        )
     if storage != "milvus":
         raise ValueError("未知存储方式")
-    return VectorStore(collection_name=collection, mode=mode, create=create, update=update)
+    return VectorStore(
+        collection_name=collection, mode=mode, create=create, update=update, config=config, chat_id=chat_id
+    )
 
 
 @lru_cache(maxsize=1)
@@ -133,7 +139,8 @@ def _reranker(path, device):
     return CrossEncoder(path, device=device)
 
 
-def _rank_parents(query, hits):
+def _rank_parents(query, hits, config=None):
+    config = config or Config
     parents = {}
     for hit in hits:
         entity = hit["entity"]
@@ -145,12 +152,12 @@ def _rank_parents(query, hits):
             if meta.get("progress") is None or entity["progress"] > meta["progress"]:
                 meta["progress"] = entity["progress"]
     docs = list(parents.values())
-    limit = Config.CANDIDATE_M
-    if Config.RERANK_ENABLED and len(docs) > 1:
-        if Config.RERANK_API:
-            scores = rerank_scores(Config.RERANK_API, query, [doc.page_content for doc in docs])
+    limit = config.CANDIDATE_M
+    if config.RERANK_ENABLED and len(docs) > 1:
+        if config.RERANK_API:
+            scores = rerank_scores(config.RERANK_API, query, [doc.page_content for doc in docs])
         else:
-            model = _reranker(Config.RERANK_MODEL_PATH, Config.DEVICE)
+            model = _reranker(config.RERANK_MODEL_PATH, config.DEVICE)
             scores = model.predict([[query, doc.page_content] for doc in docs])
         docs = [
             doc for _, doc in sorted(zip(scores, docs, strict=True), key=lambda pair: pair[0], reverse=True)
@@ -166,7 +173,10 @@ def create_milvus_collection(client, name, index, metadata, has_progress=True):
     schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
     for field, size in (("parent_id", 100), ("parent_content", 65535), ("source", 255), ("timestamp", 50)):
         schema.add_field(field, DataType.VARCHAR, max_length=size)
-    if has_progress:
+    if metadata.chat_id:
+        schema.add_field("start_floor", DataType.INT64)
+        schema.add_field("end_floor", DataType.INT64)
+    elif has_progress:
         schema.add_field("progress", DataType.DOUBLE)
     params = {"IVF_FLAT": {"nlist": 128}, "HNSW": {"M": 16, "efConstruction": 200}, "FLAT": {}}
     indexes = client.prepare_index_params()
@@ -213,14 +223,19 @@ class BaseStore(ABC):
     @abstractmethod
     def parent_ids(self, ids): ...
 
-    def __init__(self, collection_name, mode, index, create, path=None, device=None, *, config=None):
+    def __init__(
+        self, collection_name, mode, index, create, path=None, device=None, *, config=None, chat_id=None
+    ):
         self.config = config or Config
         if not collection_name or not re.fullmatch(COLLECTION_PATTERN, collection_name):
             raise ValueError("请明确指定有效的集合名称")
         self.writable = create
         self.mode = mode or self.config.HYBRID_MODE
         self.index = index or self.config.DENSE_INDEX
-        self.has_progress = True
+        if chat_id is not None and not re.fullmatch(r"[a-f0-9]{64}", chat_id):
+            raise ValueError("无效的聊天标识")
+        self.chat_id = chat_id
+        self.has_progress = chat_id is None
         self.embedding = None
         self.collection_name = collection_name
         self.path, self.device = path, device
@@ -235,16 +250,36 @@ class BaseStore(ABC):
         validate_embedding_mode(self.mode, create=True)
         self.bm25 = self.mode in ("dense_bm25", "bm25") or (self.mode == "dense" and bool(api))
         dim = int(self.embedding_function.dim["dense"])
-        return build_metadata(self.config, dim, self.bm25, api=api, service_id=self.config.EMBEDDING_SERVICE)
+        return build_metadata(
+            self.config,
+            dim,
+            self.bm25,
+            api=api,
+            service_id=self.config.EMBEDDING_SERVICE,
+            chat_id=self.chat_id,
+        )
+
+    def _check_chat(self, metadata):
+        if metadata.chat_id != self.chat_id:
+            raise ValueError("聊天标识不符，文档与不同聊天的集合不能混用")
+
+    def _require_chat_write(self):
+        if not self.writable or not self.chat_id:
+            raise ValueError("只允许在当前聊天的写入连接上同步消息")
 
     def _use_metadata(self, metadata):
+        self._check_chat(metadata)
         self.embedding = metadata.embedding
-        if int(self.embedding_function.dim["dense"]) != self.embedding.dimensions:
-            raise ValueError("已有集合向量维度与原模型不匹配")
+        # 只读 BM25 预览、无新增消息的同步都无需加载向量模型。
+        if not self.chat_id or self.mode != "bm25":
+            _ = self.embedding_function
 
     @cached_property
     def embedding_function(self):
-        return get_embeddings(self.path, self.device, embedding=self.embedding)
+        model = get_embeddings(self.path, self.device, embedding=self.embedding)
+        if self.embedding is not None and int(model.dim["dense"]) != self.embedding.dimensions:
+            raise ValueError("已有集合向量维度与原模型不匹配")
+        return model
 
     def add_documents(self, documents):
         if not self.writable:
@@ -259,7 +294,11 @@ class BaseStore(ABC):
                 rows.append(
                     {
                         "id": document_id(doc),
-                        "progress": meta["progress"],
+                        **(
+                            {"start_floor": meta["start_floor"], "end_floor": meta["end_floor"]}
+                            if self.chat_id
+                            else {"progress": meta["progress"]}
+                        ),
                         "text": doc.page_content,
                         "dense_vector": np.asarray(vector, dtype=np.float32),
                         "parent_id": meta["parent_id"],
@@ -274,13 +313,24 @@ class BaseStore(ABC):
             self.write_rows(rows)
         logger.info("已写入 %d 个文档块", len(documents))
 
-    def hybrid_search_with_rerank(self, query, k=None, *, progress_min: float = 0, progress_max: float = 1):
+    def hybrid_search_with_rerank(
+        self,
+        query,
+        k=None,
+        *,
+        progress_min: float = 0,
+        progress_max: float = 1,
+        allowed_parents: set[str] | None = None,
+    ):
         k = self.config.RETRIEVAL_K if k is None else k
         if (progress_min != 0 or progress_max != 1) and not self.has_progress:
             raise ValueError("旧集合不支持进度筛选，请重新入库")
         vectors = {} if self.mode == "bm25" else self.embedding_function.encode_queries([query])
         hits = self.search(query, vectors, k, progress_min, progress_max)
-        docs = _rank_parents(query, hits)
+        if allowed_parents is not None:
+            # 预览不能同步库，编辑或删除的旧消息也不能发送给重排服务。
+            hits = [hit for hit in hits if hit["entity"]["parent_id"] in allowed_parents]
+        docs = _rank_parents(query, hits, self.config)
         for doc in docs:
             doc.metadata["source"] = self.collection_name
         return docs
@@ -299,8 +349,10 @@ class VectorStore(BaseStore):
         index=None,
         create=False,
         update=False,
+        config=None,
+        chat_id=None,
     ):
-        super().__init__(collection_name, mode, index, create, path, device)
+        super().__init__(collection_name, mode, index, create, path, device, config=config, chat_id=chat_id)
         self.client = MilvusClient(
             uri=f"http://{host or Config.MILVUS_HOST}:{port or Config.MILVUS_PORT}",
             db_name=database or Config.MILVUS_DATABASE,
@@ -332,17 +384,40 @@ class VectorStore(BaseStore):
             self.index = dense["index_type"]
             self.mode = adapt_mode(self.mode, self.bm25)
             if create:
-                if not self.has_progress:
+                if not self.has_progress and "start_floor" not in fields and not self.chat_id:
                     raise ValueError("旧集合缺少进度字段，请使用新名称重新入库")
                 if int(fields["source"]["params"]["max_length"]) < len(name):
                     raise ValueError("已有集合来源字段长度不足，请更换集合")
-            if create or self.mode != "bm25":
-                _, metadata = read_metadata(Config, schema, dim, self.bm25)
+            if create or self.mode != "bm25" or self.chat_id or "start_floor" in fields:
+                _, metadata = read_metadata(self.config, schema, dim, self.bm25)
                 self._use_metadata(metadata)
         self.client.load_collection(name)
 
     def write_rows(self, rows):
+        if not self.writable:
+            raise ValueError("检索连接不允许写入集合")
         self.client.upsert(collection_name=self.collection_name, data=rows)
+
+    def chat_rows(self):
+        if not self.chat_id:
+            raise ValueError("当前集合不属于聊天记录")
+        rows = {}
+        with closing(
+            self.client.query_iterator(
+                collection_name=self.collection_name,
+                batch_size=4096,
+                output_fields=["id", "parent_id"],
+                consistency_level="Strong",
+            )
+        ) as iterator:
+            while batch := iterator.next():
+                rows.update((row["id"], row["parent_id"]) for row in batch)
+        return rows
+
+    def delete_chat_rows(self, ids):
+        self._require_chat_write()
+        for start in range(0, len(ids), 512):
+            self.client.delete(self.collection_name, ids=ids[start : start + 512])
 
     def flush(self):
         self.client.flush(self.collection_name)
@@ -353,20 +428,24 @@ class VectorStore(BaseStore):
         )
 
     def search(self, query, vectors, k, progress_min, progress_max):
+        config = self.config
         filters = []
         if progress_min != 0 or progress_max != 1:
             filters.extend([f"progress >= {progress_min}", f"progress <= {progress_max}"])
         expr = " and ".join(filters)
         fields = ["parent_id", "parent_content", "timestamp"]
+        if self.chat_id:
+            fields.extend(["start_floor", "end_floor"])
+        consistency = {"consistency_level": "Strong"} if self.chat_id else {}
         if self.has_progress:
             fields.append("progress")
         routes = []
         if self.mode in ("dense", "dense_sparse", "dense_bm25"):
-            limit = k if self.mode == "dense" else Config.DENSE_K or k
+            limit = k if self.mode == "dense" else config.DENSE_K or k
             params = {
-                "IVF_FLAT": {"nprobe": Config.NPROBE},
+                "IVF_FLAT": {"nprobe": config.NPROBE},
                 "FLAT": {},
-                "HNSW": {"ef": max(Config.EF, limit)},
+                "HNSW": {"ef": max(config.EF, limit)},
             }
             routes.append(
                 (
@@ -381,9 +460,9 @@ class VectorStore(BaseStore):
             param = (
                 {"metric_type": "BM25", "params": {}}
                 if self.bm25
-                else {"metric_type": "IP", "params": {"drop_ratio_search": Config.SPARSE_DROP_RATIO}}
+                else {"metric_type": "IP", "params": {"drop_ratio_search": config.SPARSE_DROP_RATIO}}
             )
-            routes.append(("sparse_vector", data, param, Config.SPARSE_K or k))
+            routes.append(("sparse_vector", data, param, config.SPARSE_K or k))
         if len(routes) == 1:
             field, data, param, _ = routes[0]
             results = self.client.search(
@@ -394,6 +473,7 @@ class VectorStore(BaseStore):
                 search_params=param,
                 limit=k,
                 output_fields=fields,
+                **consistency,
             )
         else:
             requests = [
@@ -403,8 +483,9 @@ class VectorStore(BaseStore):
             results = self.client.hybrid_search(
                 collection_name=self.collection_name,
                 reqs=requests,
-                ranker=WeightedRanker(Config.DENSE_WEIGHT, Config.SPARSE_WEIGHT),
+                ranker=WeightedRanker(config.DENSE_WEIGHT, config.SPARSE_WEIGHT),
                 limit=k,
                 output_fields=fields,
+                **consistency,
             )
         return results[0]
