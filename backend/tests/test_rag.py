@@ -44,17 +44,17 @@ class RagTest(unittest.TestCase):
             cuda_available.return_value = False
             self.cfg.reload()
             embedding_provider.get_embeddings()
-            client.assert_called_with(str(self.cfg.root / "rag/models/bge_m3"), "cpu")
+            client.assert_called_with(str(self.cfg.root / "rag/models/bge_m3"), "cpu", "")
             self.assertEqual(self.cfg.read()["device"]["device"], "cuda")
 
             cuda_available.return_value = True
             self.cfg.reload()
             embedding_provider.get_embeddings()
-            client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cuda")
+            client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cuda", "")
 
             self.cfg.update({"device": {"device": "cpu"}})
             embedding_provider.get_embeddings()
-            client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cpu")
+            client.assert_called_with(self.cfg.EMBEDDING_MODEL_PATH, "cpu", "")
 
     def test_sparse_rows(self):
         matrix = csr_array([[0, 0.5, 0], [1, 0, 2]])
@@ -153,7 +153,6 @@ class RagTest(unittest.TestCase):
             page_content="下周三",
             metadata={"progress": 0.25, "parent_id": "1", "parent_content": "下周三去湖边"},
         )
-        self.addCleanup(vector_store._store.cache_clear)
         for mode in ("dense_sparse", "dense_bm25"):
             self.cfg.update({"retrieval": {"hybrid_mode": mode}})
             store = vector_store.get_vector_store("book", create=True)

@@ -77,6 +77,7 @@ def process_documents(
     *,
     strict=False,
     source_paths=None,
+    encoder=None,
 ) -> list[Document]:
     parent_chunk_size = parent_chunk_size if parent_chunk_size is not None else Config.PARENT_CHUNK_SIZE
     child_chunk_size = child_chunk_size if child_chunk_size is not None else Config.CHILD_CHUNK_SIZE
@@ -100,7 +101,9 @@ def process_documents(
         path = doc.metadata["file_path"]
         logger.info("处理文档: %s, 切块策略: %s", path, strategy)
         if strategy == "semantic":
-            child_splitter = SemanticSplitter(doc.page_content, child_chunk_size, chunk_overlap)
+            child_splitter = SemanticSplitter(
+                doc.page_content, child_chunk_size, chunk_overlap, encoder=encoder
+            )
             parent_docs = child_splitter.split(doc, parent_chunk_size)
         else:
             markdown = strategy == "auto" and os.path.splitext(path)[1].lower() == ".md"

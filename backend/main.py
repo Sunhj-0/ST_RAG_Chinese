@@ -34,6 +34,7 @@ from model_settings import (
     model_status,
     require_local,
 )
+from rag.core.collection_metadata import collection_info, complete_metadata
 from rag.core.ingestion import ingest
 from rag.core.model_api import ModelAPIError
 from rag.core.vector_store import (
@@ -203,8 +204,6 @@ def configure_models(request: Request, data: ModelSettings):
     with exclusive():
         changes = {"model": data.model_dump()}
         retrieval = {}
-        if data.embedding_provider == "api" and Config.HYBRID_MODE in ("dense_sparse", "sparse"):
-            retrieval["hybrid_mode"] = "dense_bm25"
         if data.rerank_provider == "local" and not local_rerank_available(Config):
             retrieval["rerank_enabled"] = False
         if retrieval:
@@ -220,7 +219,7 @@ def configure_models(request: Request, data: ModelSettings):
 
 @app.put("/api/model-keys/{scope}")
 @app.delete("/api/model-keys/{scope}")
-async def manage_key(request: Request, scope: KeyScope):
+async def manage_key(request: Request, scope: KeyScope, service: str = "default"):
     require_local(request)
     # 不交给 Pydantic 解析密钥，避免自动的 422 错误回显原始输入。
     value = None
@@ -235,7 +234,7 @@ async def manage_key(request: Request, scope: KeyScope):
         value = raw.decode("ascii").strip()
     with exclusive():
         try:
-            Config.save_key(scope, value)
+            Config.save_key(scope, value, service=service)
         except ValueError as exc:
             raise HTTPException(422, "请检查密钥或后端密钥文件格式") from exc
         except OSError as exc:
@@ -263,8 +262,6 @@ def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all")
         if scope != "index" and data.candidate_m > data.retrieval_k:
             raise HTTPException(422, "返回父块数不能超过召回数")
         try:
-            if scope != "index":
-                validate_embedding_mode(data.hybrid_mode)
             Config.update({"retrieval": changes})
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -285,14 +282,20 @@ def collections():
                 info = details[name] = {}
                 try:
                     info["rows"] = client.get_collection_stats(name)["row_count"]
-                    fields = collection_schema(client, name)["fields"]
+                    schema = collection_schema(client, name)
+                    fields = schema["fields"]
                     info["progress"] = any(f["name"] == "progress" for f in fields)
                     available = client.list_indexes(name)
+                    dense = sparse = None
                     if "dense_vector" in available:
-                        indexes[name] = client.describe_index(name, "dense_vector")["index_type"]
+                        dense = client.describe_index(name, "dense_vector")
+                        indexes[name] = dense["index_type"]
                     if "sparse_vector" in available:
-                        info["sparse_metric"] = client.describe_index(name, "sparse_vector")["metric_type"]
+                        sparse = client.describe_index(name, "sparse_vector")
+                        info["sparse_metric"] = sparse["metric_type"]
+                    info.update(collection_info(Config, schema, dense, sparse))
                 except (MilvusException, RuntimeError, OSError, KeyError, TypeError, ValueError):
+                    info.update(metadata="incompatible", error="无法读取集合的字段或索引信息")
                     logger.warning("集合 %s 的部分信息无法读取", name, exc_info=True)
             return {
                 "database": Config.MILVUS_DATABASE,
@@ -303,6 +306,30 @@ def collections():
     except Exception as exc:
         logger.exception("读取集合失败")
         raise HTTPException(503, "无法读取 Milvus 集合") from exc
+
+
+class MetadataConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: CollectionName
+
+
+@app.put("/api/collections/{name}/metadata")
+def confirm_metadata(request: Request, name: CollectionName, data: MetadataConfirmation):
+    require_local(request)
+    with exclusive():
+        if data.confirm != name:
+            raise HTTPException(422, "请确认要补全模型信息的集合名称")
+        try:
+            with closing(database_client()) as client:
+                if name not in collection_names(client):
+                    raise HTTPException(404, "集合不存在")
+                complete_metadata(client, name, Config)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (MilvusException, RuntimeError, OSError, KeyError, TypeError) as exc:
+            logger.exception("无法补全集合的模型信息")
+            raise HTTPException(503, "无法补全模型信息，请刷新集合并检查 Milvus 是否支持自定义属性") from exc
+        return {"collection": name, "metadata": "v2"}
 
 
 @app.delete("/api/collections/{name}")
@@ -340,9 +367,10 @@ def recall(data: Query):
     with exclusive():
         try:
             store = get_vector_store(data.collection, create=False)
-            docs = store.hybrid_search_with_rerank(
-                data.query, progress_min=data.progress_min, progress_max=data.progress_max
-            )
+            with closing(store.client):
+                docs = store.hybrid_search_with_rerank(
+                    data.query, progress_min=data.progress_min, progress_max=data.progress_max
+                )
         except ModelAPIError as exc:
             raise HTTPException(502, str(exc)) from exc
         except ValueError as exc:
@@ -406,13 +434,14 @@ def start_selected(
 
 
 def schedule(tasks, request, files=(), attachments=()):
-    try:
-        validate_embedding_mode(request.mode, create=True)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
     if not operation.acquire(blocking=False):
         raise HTTPException(409, "已有任务正在执行")
     try:
+        if request.confirm_update is None:
+            try:
+                validate_embedding_mode(request.mode, create=True)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         with closing(database_client()) as client:
             exists = request.collection in collection_names(client)
         if exists and request.confirm_update != request.collection:

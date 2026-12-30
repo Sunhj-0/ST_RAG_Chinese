@@ -364,7 +364,18 @@
 #ci-menu #ci-catalog select { padding: 4px; height: auto; margin-bottom: 6px; }
 #ci-menu #ci-catalog option { padding: 6px; }
 #ci-menu #ci-catalog option:checked { background: var(--ci-accent); color: var(--ci-bg); }
-#ci-menu #ci-description:not(:empty) { display: block; margin-bottom: 8px; }
+#ci-menu #ci-description:empty, #ci-menu #ci-destination-info:empty { display: none; }
+#ci-menu :is(#ci-description, #ci-destination-info):not(:empty) {
+    display: block;
+    padding: 6px 10px;
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    border-left: 3px solid var(--ci-accent);
+    background: rgb(122 162 247 / 8%);
+    color: var(--ci-fg);
+}
+#ci-menu #ci-description { margin-top: 8px; }
+#ci-menu #ci-metadata { color: var(--ci-accent); margin-bottom: 8px; }
 #ci-menu #ci-delete { margin-top: 8px; color: #f08080; }
 #ci-menu #ci-inputs { margin: 0; border: 0; }
 #ci-menu .ci-files { margin: 0 0 8px; border-bottom: 0; }

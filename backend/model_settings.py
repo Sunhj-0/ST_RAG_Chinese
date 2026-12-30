@@ -9,13 +9,16 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-ModelName = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[a-zA-Z0-9_./:@+-]+$")]
+from base.config import MODEL_NAME_PATTERN, SERVICE_ID_PATTERN
+
+ModelName = Annotated[str, Field(min_length=1, max_length=160, pattern=MODEL_NAME_PATTERN)]
 KeyScope = Literal["shared", "embedding", "rerank"]
 
 
 class ModelSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     embedding_provider: Literal["local", "api", "dashscope"]
+    embedding_service: str = Field(default="default", pattern=SERVICE_ID_PATTERN)
     embedding_model: ModelName
     embedding_dimensions: int = Field(ge=2, le=32768)
     rerank_provider: Literal["local", "api"]
@@ -62,7 +65,9 @@ def model_status(config):
         "embedding_model": model["embedding_model"],
         "embedding_dimensions": config.EMBEDDING_DIMENSIONS,
         "rerank_model": model["rerank_model"],
-        "embedding_host": urlsplit(model["embedding_base_url"]).hostname,
+        "embedding_service": config.EMBEDDING_SERVICE,
+        "embedding_services": config.EMBEDDING_SERVICES,
+        "embedding_host": config.EMBEDDING_SERVICES[config.EMBEDDING_SERVICE]["host"],
         "rerank_host": urlsplit(model["rerank_url"]).hostname,
         "saved_keys": config.SAVED_KEYS,
         "shared_key_allowed": config.SHARED_KEY_ALLOWED,

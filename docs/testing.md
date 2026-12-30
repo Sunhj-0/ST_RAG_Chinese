@@ -37,6 +37,7 @@ uv run --no-sync --with pytest python -m pytest
 | `test_config.py`、`test_setup.py` | 配置叠加、错误回滚、密钥保存与来源限制、静态目录保护、安装器和模拟首次启动 |
 | `test_api.py` | IP 和跨域白名单、文件选择、临时文件清理、更新确认、互斥和写入校验 |
 | `test_model_api.py` | 两种向量协议、分批、重排、序号、非法数值、超时、模型不匹配和错误脱敏 |
+| `test_services.py`、`test_collection_metadata.py` | 服务与密钥隔离、同维度不同模型、配置重载、旧摘要歧义、手动补全、篡改检测、模式适配、语义追加和 BM25 跳过向量调用 |
 | `test_rag.py` | 中文分块与进度、本地和混合检索、父块排序、CLI 策略和历史 |
 | `test_loaders.py` | 旋转灰度 PDF、DOCX 内嵌图片与表格、PPTX 按需加载 OCR |
 | `tests/*.test.mjs` | 资料库路径、菜单状态、提示词注入、后台干跑、来源定位和离线降级 |
@@ -51,11 +52,13 @@ uv run --no-sync --with pytest python -m pytest
 .\.venv\Scripts\python.exe -m tests.index_smoke
 .\.venv-api\Scripts\python.exe -m tests.api_smoke
 .\.venv-api\Scripts\python.exe -m tests.browser_smoke
+.\.venv\Scripts\python.exe -m tests.collection_smoke
 ```
 
 - `index_smoke` 使用固定向量和真实 Milvus 验证新建、更新、三种索引、进度过滤及单路和双路检索。
 - `api_smoke` 使用临时配置、模拟厂商和真实 Milvus。从 HTTP 保存合成密钥，导入两个测试文件，验证重排能改变结果顺序。
-- `browser_smoke` 使用独立浏览器配置、临时安装目录和本机随机端口。默认寻找 Chromium 或 Windows Edge，可通过 `ST_RAG_BROWSER` 指定可执行文件。测试页面模拟 SillyTavern 事件，实际加载扩展、请求后端、入库、查询、注入并清除密钥。厂商响应使用与 `api_smoke` 相同的模拟接口。
+- `browser_smoke` 使用独立浏览器配置、临时安装目录和本机随机端口。默认寻找 Chromium 或 Windows Edge，可通过 `ST_RAG_BROWSER` 指定可执行文件。测试页面模拟 SillyTavern 事件，实际加载扩展、请求后端、入库、切换本地默认模型、使用原 API 集合查询、注入并清除密钥。厂商响应使用与 `api_smoke` 相同的模拟接口。
+- `collection_smoke` 需要完整环境和已配置的本地 BGE-M3 权重，使用 CPU、模拟 API 和两个临时集合。验证旧 API 摘要补全保留原描述、重载配置、同维度本地与 API 集合交替检索，以及在默认模型和索引均不同的情况下做语义追加。该测试要求 Milvus 支持自定义集合属性。
 - 可选的 `python -m tests.milvus_smoke` 会读取**已配置文档目录**并使用实际模型。请事先将目录指向专用样例，确认模型配置。使用 API 可能上传文本和产生费用。
 
 ## 发布前人工验收

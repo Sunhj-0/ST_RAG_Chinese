@@ -352,7 +352,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(info["database"], "strag")
         self.assertEqual(info["names"], ["book", "other"])
         self.assertEqual(info["indexes"], {"book": "HNSW"})
-        self.assertEqual(info["details"]["book"], {"rows": 12, "progress": True})
+        book = info["details"]["book"]
+        self.assertEqual((book["rows"], book["progress"], book["metadata"]), (12, True, "incompatible"))
         self.assertNotIn("defaults", info)
         with patch.object(main, "drop_collection") as drop:
             path = "/api/collections/book"

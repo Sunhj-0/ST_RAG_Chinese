@@ -1,7 +1,8 @@
 import configparser
 import json
 import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from ipaddress import ip_network
 from pathlib import Path
 from string import Formatter
@@ -10,6 +11,9 @@ from threading import RLock
 from urllib.parse import urlsplit
 
 from .path_tools import get_project_root
+
+SERVICE_ID_PATTERN = r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+MODEL_NAME_PATTERN = r"^[a-zA-Z0-9_./:@+-]{1,160}$"
 
 PROMPT_FIELDS = {
     "rag": {"context", "question"},
@@ -75,10 +79,11 @@ def _key_origin(model, scope):
     return embedding if scope == "embedding" else rerank
 
 
-def _model_api(model, kind, shared_key, secrets):
-    provider = model.get(f"{kind}_provider", "local")
-    if provider == "local":
-        return None
+def _key_slot(scope, service):
+    return scope if service == "default" else f"embedding_service:{service}:key"
+
+
+def _model_api(model, kind, provider, shared_key, secrets, service="default") -> ModelAPI:
     native = kind == "embedding" and provider == "dashscope"
     if provider != "api" and not native:
         raise ValueError(f"不支持的 model.{kind}_provider")
@@ -108,10 +113,14 @@ def _model_api(model, kind, shared_key, secrets):
     # 菜单密钥绑定保存时的服务来源。后续换网关不能把旧密钥带到新地址。
     origin = _origin(url)
     env = model.get(f"{kind}_env_key")
-    if kind in secrets:
-        key = secrets[kind] if secrets.get(f"{kind}_origin") == origin else None
+    slot = _key_slot(kind, service)
+    if slot in secrets:
+        key = secrets[slot] if secrets.get(f"{slot}_origin") == origin else None
     elif env:
         key = os.getenv(env)
+    elif service != "default":
+        # 即使域名相同，不同工作空间也不能隐式共用默认服务的凭据。
+        key = None
     elif model.get(f"{kind}_api_key"):
         key = model[f"{kind}_api_key"]
     elif not _key_origin(model, "shared"):
@@ -127,6 +136,47 @@ def _model_api(model, kind, shared_key, secrets):
         )
         key = shared_key if origin == chat or preset else None
     return ModelAPI(provider, name, url, timeout, key)
+
+
+def _embedding_services(cfg, shared_key, secrets):
+    """预先解析每个受信任地址，集合只能按 ID 选择服务和协议。"""
+    model = cfg["model"]
+    profiles = {"default": dict(model)}
+    for section in cfg.sections():
+        if not section.startswith("embedding_service:"):
+            continue
+        service = section.split(":", 1)[1]
+        if service == "default" or not re.fullmatch(SERVICE_ID_PATTERN, service):
+            raise ValueError("向量服务标识无效或与 default 冲突")
+        options = cfg[section]
+        if not options.get("base_url") or options.keys() - {"base_url", "env_key", "models"}:
+            raise ValueError("向量服务必须填写 base_url，可选 env_key 和 models")
+        profiles[service] = {
+            "embedding_base_url": options["base_url"],
+            "embedding_env_key": options.get("env_key", ""),
+            "embedding_models": options.get("models", ""),
+            "embedding_model": model["embedding_model"],
+            "api_timeout": model["api_timeout"],
+        }
+
+    services = {}
+    candidates = []
+    status = {}
+    for service, profile in profiles.items():
+        names = [profile["embedding_model"], "text-embedding-v4"]
+        names.extend(n.strip() for n in profile.get("embedding_models", "").split(",") if n.strip())
+        if not all(re.fullmatch(MODEL_NAME_PATTERN, name) for name in names):
+            raise ValueError("向量模型名无效，请检查 embedding_model 或历史模型列表")
+        services[service] = {}
+        for provider in ("api", "dashscope"):
+            api = _model_api(profile, "embedding", provider, shared_key, secrets, service)
+            services[service][provider] = api
+            candidates.extend((service, replace(api, model=name)) for name in dict.fromkeys(names))
+        status[service] = {
+            "host": urlsplit(profile["embedding_base_url"]).hostname,
+            "saved_key": bool(secrets.get(_key_slot("embedding", service))),
+        }
+    return services, tuple(candidates), status
 
 
 class Settings:
@@ -186,13 +236,17 @@ class Settings:
 
         model = cfg["model"]
         key = model.get("dashscope_api_key") or os.getenv(model["env_api_key"])
-        embedding = _model_api(model, "embedding", key, secrets)
-        if (
-            embedding
-            and embedding.provider == "api"
-            and retrieval["hybrid_mode"] in ("dense_sparse", "sparse")
-        ):
-            retrieval["hybrid_mode"] = "dense_bm25"
+        services, candidates, status = _embedding_services(cfg, key, secrets)
+        service = model.get("embedding_service", "default")
+        provider = model.get("embedding_provider", "local")
+        rerank_provider = model.get("rerank_provider", "local")
+        if service not in services:
+            raise ValueError("未配置所选向量服务")
+        if provider not in ("local", "api", "dashscope"):
+            raise ValueError("不支持的 model.embedding_provider")
+        revision = model.get("embedding_local_revision", "")
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]{0,128}", revision):
+            raise ValueError("本地向量模型版本标识无效")
         dimensions = int(model.get("embedding_dimensions", 1024))
         batch_size = int(model.get("embedding_batch_size", 10))
         if not 2 <= dimensions <= 32768 or not 1 <= batch_size <= 32:
@@ -209,10 +263,17 @@ class Settings:
             LLM_MODEL=model["dashscope_model"],
             DASHSCOPE_API_KEY=key,
             DASHSCOPE_BASE_URL=model["dashscope_base_url"],
-            EMBEDDING_API=embedding,
+            EMBEDDING_API=services[service].get(provider),
+            EMBEDDING_SERVICE=service,
+            EMBEDDING_LOCAL_REVISION=revision,
+            EMBEDDING_SERVICES=status,
+            _embedding_apis=services,
+            _embedding_candidates=candidates,
             EMBEDDING_DIMENSIONS=dimensions,
             EMBEDDING_BATCH_SIZE=batch_size,
-            RERANK_API=_model_api(model, "rerank", key, secrets),
+            RERANK_API=None
+            if rerank_provider == "local"
+            else _model_api(model, "rerank", rerank_provider, key, secrets),
             SAVED_KEYS={scope: bool(secrets.get(scope)) for scope in ("shared", "embedding", "rerank")},
             SHARED_KEY_ALLOWED=bool(_key_origin(model, "shared")),
             EMBEDDING_MODEL_PATH=str(self.root / model["embedding_path"]),
@@ -249,6 +310,20 @@ class Settings:
         """重新读取两个文件，验证失败时保留当前配置。"""
         return self._apply(None)
 
+    def embedding_api(self, service_id: str, provider: str, model: str) -> ModelAPI:
+        """复用该服务的地址和凭据，模型名由集合记录指定。"""
+        if not re.fullmatch(MODEL_NAME_PATTERN, model):
+            raise ValueError("向量模型名无效")
+        try:
+            api = self._embedding_apis[service_id][provider]
+        except KeyError:
+            raise ValueError("未配置集合所需的向量服务或协议，请检查后端配置") from None
+        return replace(api, model=model)
+
+    def embedding_candidates(self) -> tuple[tuple[str, ModelAPI], ...]:
+        """旧集合摘要匹配只枚举受信任的服务，不调用远程模型。"""
+        return self._embedding_candidates
+
     def update(self, changes):
         """按节更新，例如 {"retrieval": {"rerank_enabled": True}}。None 移除单项覆盖。"""
         return self._apply(changes)
@@ -261,27 +336,34 @@ class Settings:
             raise ValueError("请检查 data/secrets.json 格式")
         return data
 
-    def save_key(self, scope, value):
+    def save_key(self, scope, value, service="default"):
         """只允许更新本扩展管理的三种密钥。None 删除，空字符串不覆盖。"""
         if scope not in ("shared", "embedding", "rerank"):
             raise ValueError("未知密钥用途")
         with self._lock:
             self.check_private_directory()
             cfg = self._state[0]
+            if service not in self.EMBEDDING_SERVICES or (service != "default" and scope != "embedding"):
+                raise ValueError("未知服务或不支持的密钥用途")
+            slot = _key_slot(scope, service)
             secrets = self._secrets()
             if value is None:
-                secrets.pop(scope, None)
-                secrets.pop(f"{scope}_origin", None)
+                secrets.pop(slot, None)
+                secrets.pop(f"{slot}_origin", None)
             elif (
                 not 1 <= len(value) <= 2048 or not value.isascii() or not value.isprintable() or " " in value
             ):
                 raise ValueError("API 密钥为空或包含非法字符")
             else:
-                origin = _key_origin(cfg["model"], scope)
+                origin = (
+                    _key_origin(cfg["model"], scope)
+                    if service == "default"
+                    else _origin(cfg[f"embedding_service:{service}"]["base_url"])
+                )
                 if not origin:
                     raise ValueError("不同来源的模型请分别保存专用密钥")
-                secrets[scope] = value
-                secrets[f"{scope}_origin"] = origin
+                secrets[slot] = value
+                secrets[f"{slot}_origin"] = origin
             values = self._values(cfg, secrets)
             self.secret_path.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(dir=self.secret_path.parent, delete=False) as tmp:

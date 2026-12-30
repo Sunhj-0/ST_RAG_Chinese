@@ -19,6 +19,7 @@
 ```json
 {
   "embedding_provider": "api",
+  "embedding_service": "default",
   "embedding_model": "text-embedding-v4",
   "embedding_dimensions": 1024,
   "rerank_provider": "api",
@@ -26,7 +27,9 @@
 }
 ```
 
-向量来源支持 `local`、`api`、`dashscope`，重排支持 `local`、`api`。切到仅支持稠密的兼容 API 时，冲突的模型稀疏检索会改成 `dense_bm25`。选择缺少本地模型的本地重排会关闭重排。模型切换不迁移已有集合。
+向量来源支持 `local`、`api`、`dashscope`，可选 `embedding_service` 缺省为 `default`。仅影响新集合的向量配置。兼容 API 新建集合使用 `dense_bm25`，保留原检索偏好。重排支持 `local`、`api`，选择缺少本地权重的本地重排会关闭重排。
+
+`models.embedding_services` 按服务标识列出 `host` 和 `saved_key`（专用菜单密钥是否已保存）。新增服务通过 `PUT` 或 `DELETE /api/model-keys/embedding?service=second` 管理，不接受 `shared` 或 `rerank` 用途。省略查询参数时操作 `default`。密钥接口独立于当前选中的新建默认模型。
 
 响应中的 `models` 包含上面的参数以及实际模型显示名 `embedding`、`rerank`，向量配置状态 `embedding_available`，服务域名 `embedding_host`、`rerank_host`，默认入库模式 `index_mode`、是否允许共用密钥 `shared_key_allowed` 和按用途标记已存密钥的布尔映射 `saved_keys`。API 可用状态只检查是否有适用密钥，本地检查依赖和模型文件或目录，无法证明服务授权或权重完整。
 
@@ -57,9 +60,27 @@
 - `GET /api/collections` 返回数据库名 `database`、集合名称数组 `names`、稠密索引映射 `indexes` 和集合信息 `details`。单个集合的行数、进度字段或稀疏度量可能缺失。
 - `POST /api/index` 整目录入库，示例为 `{"collection":"book","mode":"dense_bm25"}`。模式也可为 `dense_sparse`，省略时使用 `models.index_mode`。
 - `POST /api/index/selected` 使用 `multipart/form-data` 和 `X-ST-RAG: index`。表单 `options` 为 JSON 字符串，可在上述字段之外附加 `documents` 相对路径数组。可重复提交 `files` 本机文件和 `attachments` 资料库 TXT。三种来源至少选择一个文件。
-- 两个入库接口更新已有集合都需附加 `"confirm_update":"book"`，名称必须与目标一致。响应 202 仅表示已受理。按主键更新会保留未覆盖的历史块。
+- 两个入库接口更新已有集合都需附加 `"confirm_update":"book"`，名称必须与目标一致。更新时使用原集合的向量模型、维度和实际索引，忽略请求的建库模式。响应 202 仅表示已受理。按主键更新会保留未覆盖的历史块。
+- `PUT /api/collections/book/metadata` 要求本机模型管理权限和 `X-ST-RAG: models`，请求体为 `{"confirm":"book"}`。只补全唯一匹配的历史标记，或由用户确认的无标记本地 BGE-M3 集合。成功返回 `{"collection":"book","metadata":"v2"}`。不接受自选模型参数，不允许覆盖 v2 记录。
 - `GET /api/index` 轮询最近任务。响应含 `state`（idle、running、success、error）、`done`、`total`、`message`，任务开始后还含 `collection`。进度以写入的子块数计算，最终以 success 为准。
 - `DELETE /api/collections/book?confirm=book` 永久删除对应集合。名称确认不能替代权限管理。请勿在此数据库存放无关业务集合。
+
+### 集合信息示例
+
+`GET /api/collections` 中的 `details.book` 可包含如下信息。
+
+```json
+{
+  "rows": 12, "progress": true, "sparse_metric": "BM25",
+  "metadata": "v2", "mode": "dense_bm25",
+  "embedding": {
+    "provider": "api", "model": "text-embedding-v4", "dimensions": 1024,
+    "service_id": "default", "host": "cn-beijing.maas.qianwenaiapi.com", "available": true
+  }
+}
+```
+
+`metadata` 可为 `v2`、`legacy_local`、`legacy_api`、`unmarked`、`incompatible`。无法使用时可能返回 `error` 或省略 `embedding`。本地模型的服务和域名为 null。`mode` 表示与索引匹配的混合检索方式。读取列表不加载模型，也不向厂商发请求。
 
 ## 召回与预览
 
@@ -73,7 +94,9 @@
 {"items":[{"text":"星期三约好在湖边散步。","source":"book","progress":0.32}]}
 ```
 
-查询去除两端空白后为 1–4096 字。进度为可选的闭区间，默认 [0, 1]。按子块起点筛选，返回父块。旧集合仅支持完整范围，进度为 null。无结果返回空数组。
+查询去除两端空白后为 1–4096 字。进度为可选的闭区间，默认 [0, 1]。按子块起点筛选，返回父块。缺少进度字段的旧集合仅支持完整范围，进度为 null。无结果返回空数组。
+
+后端按集合解析模型，不接受客户端指定向量服务。保存的 `hybrid_mode` 与集合兼容时直接使用，否则仅本次请求采用集合的 `mode`。实际执行 `bm25` 时跳过向量接口。重排仍按全局设置执行。
 
 `POST /api/progress-preview` 使用相同请求去掉 `query`。返回 `left`、`right` 两个子块，各含 `text` 和 `progress`。空范围两端均为 null，只有一个命中时两端相同。
 

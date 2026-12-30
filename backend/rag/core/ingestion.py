@@ -30,7 +30,12 @@ def ingest(collection, directory, *, mode, update, source_paths=None, strict=Tru
         if update:
             store = get_vector_store(collection, create=True, mode=mode, update=True)
             resources.callback(store.client.close)
-        docs = process_documents(directory, strict=strict, source_paths=source_paths)
+        docs = process_documents(
+            directory,
+            strict=strict,
+            source_paths=source_paths,
+            encoder=store.embedding_function if store is not None else None,
+        )
         if not docs:
             raise ValueError("未提取到可入库的文档")
         report(total=len(docs), message="正在写入")

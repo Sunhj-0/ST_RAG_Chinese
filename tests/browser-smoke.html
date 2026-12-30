@@ -46,6 +46,11 @@ async function run() {
     if (!node('progress').textContent.includes('已入库并校验')) throw Error(node('progress').textContent);
     el.collection.value = name;
     el.collection.onchange();
+    el.embedding_provider.value = 'local';
+    await node('save-models').onclick();
+    if (!node('providers').textContent.includes('本地') ||
+        !node('description').textContent.includes('text-embedding-v4') ||
+        el.hybrid_mode.value !== 'dense_bm25') throw Error('已有集合未沿用原向量模型');
     el.rerank_enabled.checked = true;
     await node('save').onclick();
     el.query.value = '湖边';

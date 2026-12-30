@@ -7,8 +7,8 @@ from langchain_core.documents import Document
 from rag.core.embedding_provider import get_embeddings
 
 
-def _sentence_vectors(sentences):
-    model = get_embeddings()
+def _sentence_vectors(sentences, encoder):
+    model = encoder if encoder is not None else get_embeddings()
     for start in range(0, len(sentences), 32):
         batch = sentences[start : start + 32]
         vectors = np.asarray(model.encode_documents(batch)["dense"], dtype=np.float32)
@@ -18,7 +18,7 @@ def _sentence_vectors(sentences):
 class SemanticSplitter:
     """同一页只编码一次，父子块共用原文坐标下的句间余弦距离。"""
 
-    def __init__(self, text, child_size, overlap):
+    def __init__(self, text, child_size, overlap, *, encoder=None):
         self.overlap = overlap
         self.positions = []
         self.distances = {}
@@ -36,7 +36,7 @@ class SemanticSplitter:
         elif self.positions:
             self.positions.pop()
         if self.positions:
-            vectors = _sentence_vectors(sentences)
+            vectors = _sentence_vectors(sentences, encoder)
             previous = next(vectors)
             for position, current in zip(self.positions, vectors, strict=True):
                 self.distances[position] = 1 - float(previous @ current)

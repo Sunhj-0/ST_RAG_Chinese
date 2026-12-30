@@ -10,6 +10,7 @@ from base import Config, logger
 
 def main(query_mode=True, data_path=None, collection=None):
     if not query_mode:
+        from model_settings import default_index_mode
         from rag.core.ingestion import ingest
         from rag.core.vector_store import (
             collection_names,
@@ -21,7 +22,6 @@ def main(query_mode=True, data_path=None, collection=None):
         if not directory.is_dir():
             logger.warning("文档目录不存在：%s", directory)
             return
-        validate_embedding_mode(Config.HYBRID_MODE, create=True)
         client = database_client()
         try:
             exists = collection in collection_names(client)
@@ -33,7 +33,10 @@ def main(query_mode=True, data_path=None, collection=None):
         ):
             print("已取消写入")
             return
-        count = ingest(collection, str(directory), mode=Config.HYBRID_MODE, update=exists, strict=False)
+        mode = default_index_mode(Config)
+        if not exists:
+            validate_embedding_mode(mode, create=True)
+        count = ingest(collection, str(directory), mode=mode, update=exists, strict=False)
         logger.info("入库完成，共 %d 个文档块", count)
         return
 

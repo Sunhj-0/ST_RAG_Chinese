@@ -42,7 +42,6 @@ class ModelAPITest(unittest.TestCase):
         self.enterContext(
             patch.object(vector_store, "_reranker", side_effect=AssertionError("加载了本地重排模型"))
         )
-        self.addCleanup(vector_store._store.cache_clear)
         self.client = self.enterContext(TestClient(main.app, client=("127.0.0.1", 50000)))
 
     def respond(self, request):
@@ -111,12 +110,12 @@ class ModelAPITest(unittest.TestCase):
         info = response.json()
         self.assertTrue(info["rerank_available"])
         self.assertEqual(info["models"]["index_mode"], "dense_bm25")
-        self.assertEqual(info["retrieval"]["hybrid_mode"], "dense_bm25")
+        self.assertEqual(info["retrieval"]["hybrid_mode"], "dense_sparse")
         options = dict(info["retrieval"], rerank_enabled=True)
         self.assertEqual(self.client.put("/api/config", json=options).status_code, 200)
         for mode in ("dense_sparse", "sparse"):
             options["hybrid_mode"] = mode
-            self.assertEqual(self.client.put("/api/config", json=options).status_code, 422)
+            self.assertEqual(self.client.put("/api/config", json=options).status_code, 200)
         res = self.client.post("/api/index", json={"collection": "book", "mode": "dense_sparse"})
         self.assertEqual(res.status_code, 422)
         self.assertFalse(main.operation.locked())
@@ -138,7 +137,7 @@ class ModelAPITest(unittest.TestCase):
         store = vector_store.get_vector_store("book", create=True)
         schema = db.create_collection.call_args.kwargs["schema"]
         schema.verify()
-        self.assertTrue(schema.description.startswith("st-rag:api:"))
+        self.assertEqual(json.loads(schema.description)["embedding"]["model"], "text-embedding-v4")
         self.assertNotIn("private", schema.description)
         store.add_documents(
             [
@@ -169,10 +168,14 @@ class ModelAPITest(unittest.TestCase):
             else {"metric_type": "BM25"}
         )
         vector_store.get_vector_store("book")
-        self.cfg.update({"model": {"embedding_model": "other"}})
+        self.cfg.update({"model": {"embedding_model": "other", "embedding_dimensions": 2048}})
         for write in (True, False):
-            with self.assertRaisesRegex(ValueError, "模型"):
-                vector_store.get_vector_store("book", create=write, update=write)
+            reopened = vector_store.get_vector_store("book", create=write, update=write)
+            self.assertEqual(reopened.embedding_function.api.model, "text-embedding-v4")
+            self.assertEqual(reopened.embedding_function.dim["dense"], 2)
+        self.cfg.update({"model": {"embedding_base_url": "https://changed.example/v1"}})
+        with self.assertRaisesRegex(ValueError, "原服务"):
+            vector_store.get_vector_store("book")
         db.search.return_value = [[]]
         vector_store.get_vector_store("book", mode="bm25").hybrid_search_with_rerank("测试")
         self.assertEqual(len(self.requests), 3)

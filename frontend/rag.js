@@ -30,7 +30,7 @@ async function api(path, method = 'GET', body, target = connection) {
     const upload = body instanceof FormData;
     const secret = path.startsWith('model-keys/');
     const headers = upload ? { 'X-ST-RAG': 'index' } : {};
-    if (secret || path === 'models') headers['X-ST-RAG'] = 'models';
+    if (secret || path === 'models' || path.endsWith('/metadata')) headers['X-ST-RAG'] = 'models';
     if (!upload && body) headers['Content-Type'] = secret ? 'text/plain' : 'application/json';
     const response = await fetch(endpoint(target) + '/api/' + path, {
         method, cache: 'no-store', redirect: 'error',
@@ -166,6 +166,19 @@ export function visibleFields(mode, index) {
     return names;
 }
 
+function collectionMode(mode, details) {
+    if (!details?.mode || mode === 'dense') return mode;
+    return mode.includes('bm25') === (details.mode === 'dense_bm25') ? mode : details.mode;
+}
+
+function embeddingLabel(model) {
+    if (!model) return '';
+    const service = model.provider === 'local' ? '本地' : [
+        model.provider === 'dashscope' ? 'DashScope' : 'API', model.service_id, model.host,
+    ].filter(Boolean).join(' · ');
+    return `${service} · ${model.model} · ${model.dimensions} 维`;
+}
+
 function previewCard(title, item) {
     const card = document.createElement('section');
     const heading = document.createElement('strong');
@@ -222,10 +235,11 @@ export function mountMenu(form, inspect, invalidate) {
                 <summary>检索集合 · <span id="ci-selected">未选择</span></summary>
                 <small id="ci-database"></small>
                 <select name="collection" aria-label="检索集合" size="4"></select>
-                <small id="ci-description"></small>
+                <button type="button" id="ci-metadata" hidden>补全集合模型信息</button>
                 <button type="button" id="ci-collections">刷新列表</button>
                 <button type="button" id="ci-delete" disabled>删除所选集合</button>
             </details>
+            <small id="ci-description" role="status"></small>
             <details><summary>数据向量化</summary>
                 <fieldset id="ci-inputs">
                 <legend>选择文件 · 可混选</legend>
@@ -233,8 +247,8 @@ export function mountMenu(form, inspect, invalidate) {
                 ${filePickerHtml}
                 <label>写入集合名称<input name="destination" required maxlength="255" pattern="[A-Za-z_][A-Za-z_0-9]*" placeholder="请输入集合名，如 novel_01"></label>
                 <div class="ci-grid">
-                    <label>稀疏类型<select name="kind"><option value="dense_sparse">BGE-M3</option><option value="dense_bm25">BM25</option></select></label>
-                    <label>稠密索引<select name="dense_index"><option>FLAT</option><option>IVF_FLAT</option><option>HNSW</option></select></label>
+                    <label>新集合稀疏类型<select name="kind"><option value="dense_sparse">BGE-M3</option><option value="dense_bm25">BM25</option></select></label>
+                    <label>新集合稠密索引<select name="dense_index"><option>FLAT</option><option>IVF_FLAT</option><option>HNSW</option></select></label>
                     <label>切块策略<select name="chunk_strategy">
                         <option value="auto">按格式自动选择</option>
                         <option value="recursive">中文递归切分</option>
@@ -242,9 +256,10 @@ export function mountMenu(form, inspect, invalidate) {
                     </select></label>
                     ${inputs(chunks)}
                 </div>
+                <small id="ci-destination-info"></small>
                 <small>自动模式对 Markdown 使用专用切分器，其余使用中文递归。语义切分会额外向量化原文语句，使用 API 时可能产生额外费用。</small>
                 <small>新名称会创建集合，已有集合需再次确认后按主键更新，旧块不会自动删除。修改索引或分块请使用新名称。</small>
-                <button type="button" id="ci-index">保存分块与索引并向量化</button>
+                <button type="button" id="ci-index">保存参数并向量化</button>
                 </fieldset>
             </details>
             <output id="ci-progress"></output>
@@ -292,13 +307,33 @@ export function mountMenu(form, inspect, invalidate) {
         updateFields();
         find('result').textContent = '';
         invalidate();
+        if (info.models?.embedding_services) return handle(refresh)();
     });
     let saved;
+    let requestedMode;
+    let legacyDenseOnly = false;
     let catalog = null;
     let refreshId = 0;
+    function updateDestination() {
+        const name = el.destination.value;
+        const details = catalog?.names.includes(name) && catalog.details?.[name];
+        const inherit = Boolean(details?.mode || details?.error);
+        el.kind.parentElement.hidden = el.dense_index.parentElement.hidden = inherit;
+        find('destination-info').textContent = !inherit ? '' : details.error || [
+            '沿用集合配置', embeddingLabel(details.embedding), catalog.indexes[name],
+            details.mode === 'dense_bm25' ? 'BM25' : '模型稀疏向量',
+        ].filter(Boolean).join(' · ');
+    }
+    el.destination.oninput = updateDestination;
     function updateFields() {
-        const mode = el.hybrid_mode.value;
         const name = el.collection.value;
+        const info = catalog?.details?.[name];
+        const mode = collectionMode(requestedMode ?? el.hybrid_mode.value, info);
+        const activeMode = collectionMode(saved?.hybrid_mode ?? mode, info);
+        el.hybrid_mode.value = mode;
+        for (const option of el.hybrid_mode.options) {
+            option.disabled = legacyDenseOnly ? option.value.includes('sparse') : collectionMode(option.value, info) !== option.value;
+        }
         const visible = visibleFields(mode, catalog?.indexes[name]);
         for (const [key] of fields) {
             el[key].disabled = !visible.includes(key);
@@ -313,13 +348,31 @@ export function mountMenu(form, inspect, invalidate) {
         find('selected').textContent = selected ? name : '未选择';
         find('delete').disabled = find('test').disabled = !selected;
         el.enabled.disabled = !selected && !el.enabled.checked;
-        const info = catalog?.details?.[name];
+        const legacy = info?.metadata;
+        const canMigrate = legacy === 'unmarked' || legacy === 'legacy_local' || (legacy === 'legacy_api' && info.embedding);
+        find('metadata').hidden = !canMigrate || find('model-settings').hidden;
+        find('metadata').textContent = legacy === 'unmarked' ? '确认旧集合使用 BGE-M3' : '补全集合模型信息';
         const notes = [];
+        if (info?.embedding) {
+            const model = info.embedding;
+            const local = model.provider === 'local';
+            notes.push([embeddingLabel(model), catalog.indexes[name], info.mode === 'dense_bm25' ? 'BM25' : '模型稀疏向量',
+                local ? (model.available ? '本地模型就绪' : '本地模型不可用') : (model.available ? '密钥已配置' : '密钥不可用'),
+            ].filter(Boolean).join(' · '));
+            if (!local && activeMode !== 'bm25') notes.push('向量检索会把查询发送给上述 API 服务。');
+        }
+        if (info?.error) notes.push(info.error);
+        if (info?.mode && mode !== requestedMode) {
+            notes.push('已按集合自动切换为' + (mode === 'dense_bm25' ? '稠密 + BM25' : '稠密 + 模型稀疏') + '。');
+        }
+        if (info?.mode && activeMode === 'bm25') notes.push('仅 BM25 不调用向量模型，开启重排后仍会调用重排模型。');
+        if (info?.mode && mode !== activeMode) notes.push('新检索方式尚未保存，聊天仍使用已保存的方式。');
         if (info?.progress === false) notes.push('旧集合仅支持全范围检索，无法写入新分块。');
         if (info?.sparse_metric && mode !== 'dense' && mode.includes('bm25') !== (info.sparse_metric === 'BM25')) {
             notes.push('当前检索方式与此集合的稀疏索引不匹配，请切换检索方式并保存。');
         }
-        find('description').textContent = notes.join(' ');
+        find('description').textContent = notes.join('\n');
+        updateDestination();
     }
     function resetCatalog(message) {
         catalog = null;
@@ -352,7 +405,9 @@ export function mountMenu(form, inspect, invalidate) {
             const metric = details.sparse_metric;
             const sparse = metric === 'BM25' ? 'BM25' : metric === 'IP' ? '稀疏 IP' : '';
             const rows = details.rows == null ? '' : details.rows + ' 行';
-            return new Option([name, rows, info.indexes[name], sparse].filter(Boolean).join(' · '), name);
+            const model = details.embedding;
+            const label = model && `${model.provider === 'local' ? '本地' : 'API'} ${model.model}`;
+            return new Option([name, label, rows, info.indexes[name], sparse].filter(Boolean).join(' · '), name);
         });
         el.collection.replaceChildren(...options);
         if (connection.collection && !info.names.includes(connection.collection)) {
@@ -474,7 +529,10 @@ export function mountMenu(form, inspect, invalidate) {
         };
     }
     range();
-    el.hybrid_mode.onchange = updateFields;
+    el.hybrid_mode.onchange = () => {
+        requestedMode = el.hybrid_mode.value;
+        updateFields();
+    };
     find('catalog').ontoggle = handle(async () => {
         if (find('catalog').open) await refresh();
     });
@@ -486,6 +544,18 @@ export function mountMenu(form, inspect, invalidate) {
         schedulePreview();
     };
     find('collections').onclick = handle(refresh);
+    find('metadata').onclick = handle(async () => {
+        const name = el.collection.value;
+        const info = catalog?.details?.[name];
+        if (!info || find('metadata').hidden) return;
+        const model = info.metadata === 'unmarked' ? '本地 BGE-M3（无标记，请核对原建库模型）' : embeddingLabel(info.embedding);
+        if (!confirm(`确认「${name}」原来使用 ${model}？\n仅写入模型信息，不会重新计算向量。无法确认时请取消。`)) return;
+        const current = version;
+        await api(`collections/${encodeURIComponent(name)}/metadata`, 'PUT', { confirm: name });
+        if (current !== version) return;
+        status.textContent = '已补全集合模型信息 · ' + name;
+        await refresh();
+    });
     find('delete').onclick = handle(async () => {
         const name = el.collection.value;
         if (!catalog?.names.includes(name) || !confirm(`确定永久删除集合「${name}」及其全部数据？此操作无法撤销。`)) return;
@@ -557,20 +627,19 @@ export function mountMenu(form, inspect, invalidate) {
         const denseOnly = models?.embedding_provider === 'api';
         const remoteRerank = models?.rerank_provider === 'api';
         find('providers').textContent = models ? [
-            `向量化 · ${remote ? 'API' : '本地'} ${models.embedding}`,
+            `新集合默认 · ${remote ? 'API' : '本地'} ${models.embedding}`,
             models.embedding_available ? '' : remote ? '缺少向量 API 密钥' : '需完整本地环境和向量权重，或应用阿里云预设。',
-            remote ? '文档片段和向量检索内容将发送给向量服务。' : '',
+            remote ? `新建时文档片段将发送给 ${models.embedding_host ?? '向量服务'}。` : '',
             remoteRerank ? '启用重排后，查询与候选父块将发送给重排服务。' : '',
         ].filter(Boolean).join(' ') : '';
         el.kind.options[0].textContent = remote ? '模型稀疏向量' : 'BGE-M3';
         el.kind.options[0].disabled = denseOnly;
         if (initial || denseOnly) el.kind.value = models?.index_mode ?? 'dense_sparse';
-        for (const option of el.hybrid_mode.options) {
-            option.disabled = denseOnly && option.value.includes('sparse');
-        }
-        if (initial || saved.hybrid_mode !== info.retrieval.hybrid_mode) el.hybrid_mode.value = info.retrieval.hybrid_mode;
-        if (denseOnly && el.hybrid_mode.value.includes('sparse')) {
-            el.hybrid_mode.value = 'dense_bm25';
+        if (initial || saved.hybrid_mode !== info.retrieval.hybrid_mode) requestedMode = info.retrieval.hybrid_mode;
+        // 旧版后端只有全局向量配置，无法按集合切换。
+        legacyDenseOnly = denseOnly && !models.embedding_services;
+        if (legacyDenseOnly && requestedMode.includes('sparse')) {
+            requestedMode = 'dense_bm25';
             find('providers').textContent += ' 原检索方式不兼容，请保存新的检索参数。';
         }
         if (initial || !info.rerank_available || saved.rerank_enabled !== info.retrieval.rerank_enabled) {
@@ -584,7 +653,7 @@ export function mountMenu(form, inspect, invalidate) {
     form.onsubmit = event => event.preventDefault();
     find('connect').onclick = connect;
     find('inspect').onclick = inspect;
-    async function saveOptions(vectorize) {
+    async function saveOptions(vectorize, inherit = false) {
         const current = version;
         const options = { ...saved };
         for (const [name] of vectorize ? chunks : fields) {
@@ -593,7 +662,7 @@ export function mountMenu(form, inspect, invalidate) {
             options[name] = el[name].valueAsNumber;
         }
         if (vectorize) {
-            options.dense_index = el.dense_index.value;
+            if (!inherit) options.dense_index = el.dense_index.value;
             options.chunk_strategy = el.chunk_strategy.value;
         } else {
             options.hybrid_mode = el.hybrid_mode.value;
@@ -603,8 +672,10 @@ export function mountMenu(form, inspect, invalidate) {
         const info = await api('config?scope=' + scope, 'PUT', options);
         if (current !== version) return false;
         saved = info.retrieval;
+        if (!vectorize) requestedMode = saved.hybrid_mode;
+        updateFields();
         invalidate();
-        status.textContent = vectorize ? '分块与索引参数已保存' : '检索参数已保存';
+        status.textContent = vectorize ? (inherit ? '分块参数已保存，沿用已有索引' : '分块与索引参数已保存') : '检索参数已保存';
         return true;
     }
     find('save').onclick = handle(() => saveOptions(false));
@@ -615,25 +686,28 @@ export function mountMenu(form, inspect, invalidate) {
         const info = await refresh();
         if (!info || current !== version || collection !== el.destination.value || mode !== el.kind.value) return;
         const exists = info.names.includes(collection);
+        const details = exists && info.details?.[collection];
         if (exists) {
-            const details = info.details?.[collection];
+            if (details?.error) throw new Error(details.error);
             if (details?.progress === false) throw new Error('旧集合缺少进度字段，请填写新的集合名称');
-            if (info.indexes[collection] && info.indexes[collection] !== el.dense_index.value) {
+            if (!details?.mode && info.indexes[collection] && info.indexes[collection] !== el.dense_index.value) {
                 throw new Error('稠密索引与已有集合不一致，请匹配原索引或填写新名称');
             }
-            if (details?.sparse_metric && details.sparse_metric !== (mode === 'dense_bm25' ? 'BM25' : 'IP')) {
+            if (!details?.mode && details?.sparse_metric && details.sparse_metric !== (mode === 'dense_bm25' ? 'BM25' : 'IP')) {
                 throw new Error('稀疏类型与已有集合不一致，请匹配原类型或填写新名称');
             }
         }
-        if (!confirm(`将${summary}提交到 ${endpoint(connection)}\n保存分块与索引并写入「${info.database} / ${collection}」？期间暂停召回。`)) return;
-        const request = { collection, mode };
+        const note = details?.embedding ? `沿用 ${embeddingLabel(details.embedding)}。` +
+            (details.embedding.provider === 'local' ? '' : '文档片段会发送到此服务。') : '';
+        if (!confirm(`将${summary}提交到 ${endpoint(connection)}\n写入「${info.database} / ${collection}」？${note}期间暂停召回。`)) return;
+        const request = { collection, mode: details?.mode || mode };
         if (exists) {
             if (!confirm(`集合「${collection}」已存在。相同主键的数据将被覆盖，其他旧块会保留。确认更新？`)) return;
             request.confirm_update = collection;
         }
         find('progress').textContent = '正在准备所选文件…';
         const body = await indexForm(request, selected);
-        if (current !== version || !await saveOptions(true)) return;
+        if (current !== version || !await saveOptions(true, Boolean(details?.mode))) return;
         find('progress').textContent = '正在提交文件…';
         const job = await api('index/selected', 'POST', body);
         if (current === version) display(job);
@@ -653,7 +727,8 @@ export function mountMenu(form, inspect, invalidate) {
     });
     find('test').onclick = handle(async () => {
         if (!el.query.value.trim()) throw new Error('请输入测试问题');
-        if (saved.hybrid_mode !== el.hybrid_mode.value || saved.rerank_enabled !== el.rerank_enabled.checked ||
+        if (collectionMode(saved.hybrid_mode, catalog?.details?.[connection.collection]) !== el.hybrid_mode.value ||
+            saved.rerank_enabled !== el.rerank_enabled.checked ||
             fields.some(([name]) => !el[name].disabled && el[name].valueAsNumber !== saved[name])) {
             throw new Error('请先保存检索参数，再测试召回');
         }

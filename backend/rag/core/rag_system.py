@@ -1,3 +1,5 @@
+from contextlib import closing
+
 from pymilvus.exceptions import MilvusException
 
 from base import Config, logger
@@ -32,10 +34,11 @@ class RAGSystem:
 
             store = get_vector_store(collection, create=False)
             unique = {}
-            for text in queries:
-                docs = store.hybrid_search_with_rerank(text, k=k)
-                for doc in docs:
-                    unique.setdefault(doc.page_content, doc)
+            with closing(store.client):
+                for text in queries:
+                    docs = store.hybrid_search_with_rerank(text, k=k)
+                    for doc in docs:
+                        unique.setdefault(doc.page_content, doc)
             return list(unique.values())[: Config.CANDIDATE_M]
         except (*LLM_ERRORS, MilvusException):
             logger.exception("记忆检索失败")

@@ -176,10 +176,8 @@ test('没有明确集合时不发起召回，也不使用旧来源或预设', as
     assert.equal(fetch.mock.callCount(), 0);
 });
 
-test('展开集合栏重新读取实际列表，切换模式不换集合，同名写入需确认', async t => {
+async function menuFixture(t) {
     let settings = { collection: 'missing', enabled: true };
-    let names = ['book'];
-    const requests = [];
     const answers = [];
     globalThis.location = { hostname: 'localhost' };
     globalThis.localStorage = {
@@ -195,7 +193,6 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     }) };
     let preview;
     t.mock.method(globalThis, 'setTimeout', fn => { preview = fn; });
-    const firstPreview = Promise.withResolvers();
     t.after(() => {
         delete globalThis.document;
         delete globalThis.localStorage;
@@ -203,7 +200,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         delete globalThis.confirm;
         delete globalThis.location;
     });
-    const { mountMenu } = await import('../frontend/rag.js?menu');
+    const { mountMenu } = await import('../frontend/rag.js?menu=' + encodeURIComponent(t.name));
     const nodes = {};
     const node = name => nodes[name] ??= {
         value: '', style: {}, parentElement: { firstChild: {}, style: { setProperty() {} } },
@@ -216,11 +213,23 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         elements: new Proxy({}, { get: (_, name) => node(name) }),
         querySelector: node,
     };
+    node('kind').options = [{ value: 'dense_sparse' }, { value: 'dense_bm25' }];
+    node('hybrid_mode').options = ['dense_sparse', 'sparse', 'bm25', 'dense_bm25', 'dense'].map(value => ({ value }));
+    node('key_scope').options = ['shared', 'embedding', 'rerank'].map(value => ({ value }));
+    node('key_scope').value = 'shared';
+    return { node, answers, get settings() { return settings; }, preview: () => preview(),
+        connect: mountMenu(form, () => {}, () => {}) };
+}
+
+test('展开集合栏重新读取实际列表，切换模式不换集合，同名写入需确认', async t => {
+    const menu = await menuFixture(t);
+    const { node, answers, preview } = menu;
+    const firstPreview = Promise.withResolvers();
+    let names = ['book'];
+    const requests = [];
     const config = { retrieval: { hybrid_mode: 'dense_sparse', dense_index: 'FLAT' }, rerank_available: true };
     const modelSaves = [];
     let failSave = false;
-    node('kind').options = [{ value: 'dense_sparse' }, { value: 'dense_bm25' }];
-    node('hybrid_mode').options = ['dense_sparse', 'sparse', 'bm25', 'dense_bm25', 'dense'].map(value => ({ value }));
     t.mock.method(globalThis, 'fetch', async (url, options) => {
         const path = new URL(url).pathname;
         if (path.startsWith('/api/model')) {
@@ -247,9 +256,9 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
         }
         return Response.json({ state: 'idle', message: '' });
     });
-    await mountMenu(form, () => {}, () => {})();
-    assert.equal(settings.collection, '');
-    assert.equal(settings.enabled, false);
+    await menu.connect();
+    assert.equal(menu.settings.collection, '');
+    assert.equal(menu.settings.enabled, false);
     assert.equal(node('#ci-test').disabled, true);
     names = ['book', 'book2'];
     node('#ci-catalog').open = true;
@@ -261,7 +270,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     assert.equal(node('historyCount').value, 4);
     node('queryMode').value = 'history';
     node('queryMode').onchange();
-    assert.equal(settings.queryMode, 'history');
+    assert.equal(menu.settings.queryMode, 'history');
     const slow = preview();
     node('lower').value = 30;
     node('lower').oninput();
@@ -280,7 +289,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     assert.equal(right.children[1].textContent, '末段');
     node('hybrid_mode').value = 'bm25';
     node('hybrid_mode').onchange();
-    assert.equal(settings.collection, 'book');
+    assert.equal(menu.settings.collection, 'book');
     node('destination').value = 'book2';
     node('kind').value = 'dense_sparse';
     await node('#ci-index').onclick();
@@ -295,7 +304,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     await node('#ci-index').onclick();
     assert.deepEqual(requests, [{ collection: 'book2', mode: 'dense_sparse', confirm_update: 'book2',
         documents: ['子目录/书.txt'] }]);
-    assert.equal(settings.collection, 'book');
+    assert.equal(menu.settings.collection, 'book');
     node('host').oninput();
     assert.equal(node('#ci-documents-count').textContent, '未选择');
     config.models = { embedding_provider: 'api', embedding: 'text-embedding-v4', embedding_available: true,
@@ -334,7 +343,7 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     assert.equal(modelSaves[0].headers['Content-Type'], 'text/plain');
     assert.equal(JSON.parse(modelSaves[1].body).embedding_model, 'text-embedding-v4');
     assert.equal(modelSaves[1].body.includes('mock-password'), false);
-    assert.equal(JSON.stringify(settings).includes('mock-password'), false);
+    assert.equal(JSON.stringify(menu.settings).includes('mock-password'), false);
     assert.match(node('model_secret').placeholder, /已保存/);
     assert.match(node('#ci-documents-count').textContent, /1 \/ 1/);
     assert.equal(node('kind').options[0].disabled, true);
@@ -361,4 +370,139 @@ test('展开集合栏重新读取实际列表，切换模式不换集合，同�
     node('host').oninput();
     assert.equal(node('model_secret').value, '');
     assert.equal(node('#ci-model-settings').hidden, true);
+});
+
+function modelConfig() {
+    return {
+        retrieval: { hybrid_mode: 'dense_sparse', dense_index: 'FLAT', retrieval_k: 8,
+            dense_k: 0, sparse_k: 0, candidate_m: 3, dense_weight: 0.5, sparse_weight: 0.5,
+            ef: 100, sparse_drop_ratio: 0, rerank_enabled: false },
+        models: {
+            embedding_provider: 'api', embedding_model: 'default-model', embedding_dimensions: 1024,
+            embedding_service: 'default', embedding_available: true, index_mode: 'dense_bm25',
+            rerank_provider: 'api', rerank_model: 'qwen3-rerank', shared_key_allowed: true,
+            saved_keys: { shared: true, embedding: false, rerank: false },
+            embedding_services: { default: { host: 'main.test' }, second: { host: 'second.test', saved_key: false } },
+        },
+    };
+}
+
+test('选择集合只改变有效模式，手动测试直接可用，更新沿用目标索引和向量配置', async t => {
+    const { node, answers, connect } = await menuFixture(t);
+    const config = modelConfig();
+    const local = { provider: 'local', model: 'BAAI/bge-m3', dimensions: 1024, available: true };
+    const remote = { provider: 'api', model: 'remote-model', service_id: 'second', host: 'second.test',
+        dimensions: 2048, available: true };
+    const details = {
+        local: { metadata: 'legacy_local', mode: 'dense_sparse', embedding: local },
+        api: { metadata: 'v2', mode: 'dense_bm25', embedding: remote },
+        legacy: { metadata: 'unmarked', error: '请确认原模型', mode: 'dense_sparse' },
+    };
+    const writes = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const { pathname } = new URL(url);
+        if (options.method !== 'GET') writes.push({ pathname, ...options });
+        if (pathname === '/api/config') {
+            if (options.method === 'PUT') config.retrieval = JSON.parse(options.body);
+            return Response.json(config);
+        }
+        if (pathname === '/api/collections') return Response.json({
+            database: 'strag', names: Object.keys(details), indexes: { local: 'HNSW', api: 'FLAT' }, details,
+        });
+        if (pathname === '/api/recall') return Response.json({ items: [{ source: 'api', text: '命中' }] });
+        if (pathname === '/api/documents') return Response.json({ files: ['书.txt'] });
+        if (pathname === '/api/collections/legacy/metadata') details.legacy = { ...details.local, metadata: 'v2' };
+        return Response.json({ state: 'idle', message: '' });
+    });
+    await connect();
+    const choose = name => {
+        node('collection').value = name;
+        node('collection').onchange();
+    };
+    choose('local');
+    assert.equal(node('hybrid_mode').value, 'dense_sparse');
+    assert.match(node('#ci-description').textContent, /BAAI\/bge-m3.*HNSW/);
+    assert.deepEqual(node('hybrid_mode').options.map(o => o.disabled), [false, false, true, true, false]);
+    choose('api');
+    assert.equal(node('hybrid_mode').value, 'dense_bm25');
+    assert.match(node('#ci-description').textContent, /second.test.*remote-model.*2048 维.*密钥已配置/);
+    assert.match(node('#ci-description').textContent, /发送.*\n.*自动切换/);
+    assert.equal(writes.length, 0);
+    node('query').value = '查询';
+    await node('#ci-test').onclick();
+    assert.match(node('#ci-result').textContent, /命中/);
+    assert.deepEqual(JSON.parse(writes.pop().body), { query: '查询', collection: 'api' });
+    node('hybrid_mode').value = 'bm25';
+    node('hybrid_mode').onchange();
+    assert.match(node('#ci-description').textContent, /把查询发送[\s\S]*尚未保存/);
+    await node('#ci-save').onclick();
+    assert.equal(JSON.parse(writes.pop().body).hybrid_mode, 'bm25');
+    assert.match(node('#ci-description').textContent, /不调用向量模型/);
+    assert.doesNotMatch(node('#ci-description').textContent, /把查询发送/);
+    choose('local');
+    assert.equal(node('hybrid_mode').value, 'dense_sparse');
+    choose('api');
+    assert.equal(node('hybrid_mode').value, 'bm25');
+    node('destination').value = 'local';
+    node('destination').oninput();
+    assert.ok(node('dense_index').parentElement.hidden);
+    assert.match(node('#ci-destination-info').textContent, /BAAI\/bge-m3.*HNSW/);
+    await node('#ci-documents-reload').onclick();
+    node('#ci-documents-all').onclick();
+    answers.push(true, true);
+    await node('#ci-index').onclick();
+    assert.equal(JSON.parse(writes.shift().body).dense_index, 'FLAT');
+    assert.deepEqual(JSON.parse(writes.shift().body.get('options')), {
+        collection: 'local', confirm_update: 'local', mode: 'dense_sparse', documents: ['书.txt'],
+    });
+    choose('legacy');
+    assert.equal(node('#ci-metadata').hidden, false);
+    answers.push(false, true);
+    await node('#ci-metadata').onclick();
+    assert.equal(writes.length, 0);
+    await node('#ci-metadata').onclick();
+    assert.equal(writes[0].pathname, '/api/collections/legacy/metadata');
+    assert.equal(writes[0].method, 'PUT');
+    assert.equal(writes[0].headers['X-ST-RAG'], 'models');
+    assert.deepEqual(JSON.parse(writes[0].body), { confirm: 'legacy' });
+    assert.equal(node('#ci-metadata').hidden, true);
+});
+
+test('切换向量服务清空未提交的密钥，专用密钥可独立管理', async t => {
+    const menu = await menuFixture(t);
+    const { node, answers, connect } = menu;
+    const config = modelConfig();
+    const writes = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const { pathname, search } = new URL(url);
+        if (options.method !== 'GET') writes.push({ pathname, search, ...options });
+        if (pathname === '/api/collections') return Response.json({ database: 'strag', names: [], indexes: {} });
+        if (pathname === '/api/index') return Response.json({ state: 'idle', message: '' });
+        if (pathname === '/api/model-keys/embedding') config.models.embedding_services.second.saved_key = options.method === 'PUT';
+        return Response.json(config);
+    });
+    await connect();
+    assert.equal(node('#ci-service').hidden, false);
+    node('model_secret').value = 'old-key';
+    node('embedding_service').value = 'second';
+    node('embedding_service').onchange();
+    assert.equal(node('model_secret').value, '');
+    assert.equal(node('key_scope').value, 'embedding');
+    assert.ok(node('key_scope').options[0].disabled);
+    assert.match(node('#ci-model-hosts').textContent, /second.test/);
+    node('model_secret').value = 'second-key';
+    await node('#ci-save-key').onclick();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].pathname + writes[0].search, '/api/model-keys/embedding?service=second');
+    assert.equal(writes[0].body, 'second-key');
+    assert.equal(node('#ci-remove-key').disabled, false);
+    assert.ok(!JSON.stringify(menu.settings).includes('second-key'));
+    answers.push(true);
+    await node('#ci-remove-key').onclick();
+    assert.equal(writes[1].search, '?service=second');
+    assert.equal(writes[1].method, 'DELETE');
+    assert.equal(node('#ci-remove-key').disabled, true);
+    node('#ci-aliyun').onclick();
+    await node('#ci-save-models').onclick();
+    assert.equal(JSON.parse(writes[2].body).embedding_service, 'second');
 });

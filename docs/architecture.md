@@ -10,7 +10,8 @@ SillyTavern
                   backend/main.py（单进程 FastAPI）
                       ├─ model_settings.py → base/config.py
                       ├─ index_files.py → ingestion.py → process_documents.py → document_loaders / text_spliter
-                      └─ vector_store.py → embedding_provider.py → 本地 BGE-M3 或 model_api.py
+                      └─ vector_store.py → collection_metadata.py → 本机服务配置
+                              │          → embedding_provider.py → 本地 BGE-M3 或 model_api.py
                               │          → 本地 CrossEncoder 或 model_api.py
                               └─ Milvus
 ```
@@ -23,8 +24,14 @@ SillyTavern
 2. 加载器提取文本。TXT 和 Markdown 保留原文，优先以 UTF-8 读取，失败时尝试 GB18030。PDF、Word、PowerPoint 和图片使用对应解析器，OCR 在本地执行。
 3. `process_documents.py` 先分父块，再分子块。自动策略对 Markdown 使用专用切分器，其他文件使用中文递归。语义策略通过统一向量接口计算句间余弦距离，父子块复用同一页的结果。进度为子块起点的字符偏移除以本文件总字符数。
 4. `VectorStore` 按 32 条组织写入批次，API 客户端再按厂商批量限制拆分。模型稀疏向量按 IP 检索，BM25 由 Milvus 中文分析器生成。重排无需参与建库。
-5. 新集合使用描述字段保存模型标记。API 标记包含协议、地址、模型名和维度的摘要。这样即使向量维度相同也能拒绝不兼容的更新。无标记的历史集合按本地模式兼容读取。只读 BM25 查询无需模型标记匹配。
+5. 新集合使用默认模型创建。已有集合由 `collection_metadata.py` 解析绑定信息，后端复核索引、维度、模型和服务后才加载编码器。追加时语义切分和写入复用同一实例。
 6. `ingestion.py` 在更新已有集合时先检查模型和索引，再解析和分块，避免无效更新触发语义计费。同名更新执行 upsert。子块主键保留历史内容哈希，同一次导入的重复文本使用位置相关的备用主键。不同导入任务中的相同正文可能覆盖原主键。HTTP 和命令行任务 flush 后用强一致性回读主键和父块关系。失败时已提交的批次会保留。
+
+## 集合模型绑定
+
+新集合的 `description` 是带 `app=st-rag` 与 `version=2` 的 JSON。每个集合只记录一份 `embedding` 和 `retrieval`，包括来源、模型名、维度、稀疏类型和 IP 度量。本地记录可选权重版本。API 记录服务标识以及协议、完整请求地址、模型名和维度的摘要。摘要用于发现配置变化，不能证明数据库可信。后端只向本机配置的服务发请求。密钥、地址原文、本地路径和设备均不写入集合。
+
+历史 API 摘要按集合实际维度、已配置的服务、两种协议与候选模型名尝试匹配，要求唯一。历史本地标记按 BGE-M3 解析。无标记集合需要用户确认原模型。补全只写 `properties.st_rag_metadata` 并回读，保留原描述。补全值与原标记冲突时拒绝使用。仅 BM25 查询检查字段与物理索引后直接走 Milvus，不需要向量服务。
 
 ## 检索
 
@@ -40,8 +47,10 @@ SillyTavern
 | `backend/config.ini` | 版本控制内的默认设置 |
 | `backend/data/config.ini` | 本地覆盖项，保存前校验并通过临时文件替换 |
 | `backend/data/secrets.json` | 菜单保存的独立密钥，API 只返回各用途是否已保存 |
-| Milvus | 文档正文、父子关系、进度、向量和索引 |
-| 后端进程 | 任务状态、操作锁、本地模型、HTTP 客户端和检索连接缓存 |
+| Milvus | 集合模型绑定、文档正文、父子关系、进度、向量和索引 |
+| 后端进程 | 任务状态、操作锁、按路径和设备缓存的模型、HTTP 连接池。本地向量模型缓存还区分权重版本 |
+
+每次检索重新打开集合并读取实际索引与服务凭据，完成后关闭 Milvus 客户端。切换集合或轮换密钥后不会复用旧的检索实例。检索模式兼容时保留，冲突时按物理索引选对应双路模式，只在本次请求生效。
 
 检索、配置修改、密钥修改、删除集合及入库共用一把进程内互斥锁。进度预览单独只读，入库时暂停。多 worker 会破坏互斥与任务进度的一致性。重启不会恢复中断任务。前端掉线时原聊天仍可继续。
 
