@@ -1,6 +1,6 @@
 export const modelPanel = `
     <details id="ci-model-settings" hidden>
-        <summary>新集合默认模型、重排与 API 密钥</summary>
+        <summary>模型</summary>
         <small>检索和更新已有集合时自动使用该集合的向量模型。重排设置供所有集合使用。</small>
         <label id="ci-service" hidden>向量 API 服务<select name="embedding_service"></select></label>
         <small id="ci-model-hosts"></small>

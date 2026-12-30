@@ -346,8 +346,16 @@
 #ci-menu :is(legend, summary) { font-weight: 600; padding: 8px 0; }
 #ci-menu small { color: var(--ci-muted); }
 #ci-menu fieldset > small { display: block; margin-bottom: 8px; }
-#ci-menu details { margin-top: 12px; border-block: 1px solid var(--ci-border); }
-#ci-menu details[open] { padding-bottom: 12px; }
+#ci-menu details {
+    margin: 12px -10px 0;
+    padding-inline: 10px;
+    border-block: 1px solid var(--ci-border);
+}
+#ci-menu details[open] {
+    padding-bottom: 12px;
+    background-color: rgb(122 162 247 / 14%);
+    background-color: color-mix(in srgb, var(--ci-accent) 14%, transparent);
+}
 #ci-menu #ci-save { margin-top: 10px; }
 #ci-menu output { white-space: pre-wrap; overflow-wrap: anywhere; }
 #ci-menu #ci-progress { margin-left: 8px; }
