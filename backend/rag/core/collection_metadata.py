@@ -1,4 +1,4 @@
-"""Milvus 集合的向量空间标识。仅从本机配置获取服务地址和密钥。"""
+"""集合的向量空间标识。仅从本机配置获取服务地址和密钥。"""
 
 import hashlib
 from importlib.util import find_spec
@@ -179,21 +179,25 @@ def collection_info(config, schema, dense, sparse):
         if not schema.get("description") and PROPERTY not in (schema.get("properties") or {}) and dim == 1024:
             info["metadata"] = "unmarked"
         info["metadata"], data = read_metadata(config, schema, dim, bm25)
-        emb = data.embedding
-        status = emb.model_dump(include={"provider", "model", "service_id", "dimensions"})
-        status.update(host=None, available=False)
-        info["embedding"] = status
-        api = emb.resolve(config)
-        if api:
-            status.update(host=urlsplit(api.url).hostname, available=bool(api.key))
-        else:
-            status["available"] = (
-                find_spec("milvus_model") is not None
-                and (Path(config.EMBEDDING_MODEL_PATH) / "sparse_linear.pt").is_file()
-            )
+        describe_embedding(config, info, data)
     except ValueError as exc:
         info["error"] = str(exc)
     return info
+
+
+def describe_embedding(config, info, data):
+    emb = data.embedding
+    status = emb.model_dump(include={"provider", "model", "service_id", "dimensions"})
+    status.update(host=None, available=False)
+    info["embedding"] = status
+    api = emb.resolve(config)
+    if api:
+        status.update(host=urlsplit(api.url).hostname, available=bool(api.key))
+    else:
+        status["available"] = (
+            find_spec("milvus_model") is not None
+            and (Path(config.EMBEDDING_MODEL_PATH) / "sparse_linear.pt").is_file()
+        )
 
 
 def complete_metadata(client, name, config):

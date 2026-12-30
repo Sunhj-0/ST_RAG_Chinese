@@ -369,6 +369,9 @@
 #ci-menu textarea { display: block; width: 100%; resize: vertical; margin: 4px 0 10px; }
 #ci-menu [hidden] { display: none !important; }
 #ci-menu #ci-catalog summary { overflow-wrap: anywhere; }
+#ci-menu #ci-catalog small { display: block; margin: 4px 0; overflow-wrap: anywhere; }
+#ci-menu #ci-catalog option:disabled { color: GrayText; }
+#ci-menu #ci-catalog button { margin-top: 4px; }
 #ci-menu #ci-catalog select { padding: 4px; height: auto; margin-bottom: 6px; }
 #ci-menu #ci-catalog option { padding: 6px; }
 #ci-menu #ci-catalog option:checked { background: var(--ci-accent); color: var(--ci-bg); }

@@ -3,6 +3,8 @@ name = "backend"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "faiss-cpu==1.14.3",
+    "jieba==0.42.1",
     "fastapi==0.136.3",
     "httpx==0.29.0",
     "langchain-core==1.9.5",

@@ -39,14 +39,24 @@ def install_extension(tavern: Path):
     print(f"前端已就绪，请刷新 SillyTavern。扩展目录 {dest}")
 
 
-def prepare_database(config):
+def prepare_database(config, *, start_milvus=False):
+    from rag.core.sqlite_store import folder
+
+    print(f"SQLite 目录 {folder(config)}")
+    try:
+        prepare_milvus(config, start_milvus)
+    except (MilvusException, OSError, RuntimeError, ValueError) as exc:
+        print(f"Milvus 不可用，仅使用 SQLite。{exc}")
+
+
+def prepare_milvus(config, start_milvus):
     address = (config.MILVUS_HOST, config.MILVUS_PORT)
     local = address[0] in ("127.0.0.1", "localhost")
     try:
         with socket.create_connection(address, timeout=2):
             pass
     except OSError as exc:
-        if not local or address[1] != 19530:
+        if not start_milvus or not local or address[1] != 19530:
             raise RuntimeError(f"无法连接已配置的 Milvus {address}，请检查服务和端口") from exc
         print("正在通过 Docker Compose 启动 Milvus，首次拉取镜像需要一些时间。")
         try:
@@ -67,7 +77,7 @@ def prepare_database(config):
                 names = client.list_databases(timeout=5)
                 break
         except (MilvusException, OSError) as exc:
-            if time.monotonic() >= deadline:
+            if not start_milvus or time.monotonic() >= deadline:
                 raise RuntimeError("Milvus 未能就绪，请检查 Docker 日志和端口") from exc
             time.sleep(2)
     database = config.MILVUS_DATABASE
@@ -83,6 +93,9 @@ def main():
     parser = argparse.ArgumentParser(description="ST RAG 中文检索 · API 版")
     parser.add_argument("--install", type=Path, help="SillyTavern 根目录")
     parser.add_argument("--check", action="store_true", help="检查环境和数据库后退出")
+    parser.add_argument(
+        "--start-milvus", action="store_true", help="未检测到本机 Milvus 时尝试调用 Docker Compose"
+    )
     args = parser.parse_args()
     Config.check_private_directory()
     from main import serve
@@ -94,7 +107,7 @@ def main():
         if path:
             install_extension(Path(path))
 
-    prepare_database(Config)
+    prepare_database(Config, start_milvus=args.start_milvus)
     if not args.check:
         print("在 SillyTavern 右下角打开菜单 → 模型与 API 密钥 → 应用阿里云预设。按 Ctrl+C 停止。")
         serve()

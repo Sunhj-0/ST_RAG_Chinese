@@ -1,3 +1,4 @@
+import sqlite3
 from contextlib import closing
 
 from pymilvus.exceptions import MilvusException
@@ -10,7 +11,8 @@ from rag.core.vector_store import get_vector_store
 
 
 class RAGSystem:
-    def __init__(self):
+    def __init__(self, storage="milvus"):
+        self.storage = storage
         self.strategy_selector = StrategySelector()
 
     def _retrieve_entry(self, query, collection, strategy=None):
@@ -32,15 +34,15 @@ class RAGSystem:
                 else:
                     queries = [result]
 
-            store = get_vector_store(collection, create=False)
+            store = get_vector_store(collection, storage=self.storage, create=False)
             unique = {}
-            with closing(store.client):
+            with closing(store):
                 for text in queries:
                     docs = store.hybrid_search_with_rerank(text, k=k)
                     for doc in docs:
                         unique.setdefault(doc.page_content, doc)
             return list(unique.values())[: Config.CANDIDATE_M]
-        except (*LLM_ERRORS, MilvusException):
+        except (*LLM_ERRORS, MilvusException, sqlite3.Error):
             logger.exception("记忆检索失败")
             return []
 

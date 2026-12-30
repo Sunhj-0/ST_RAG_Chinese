@@ -186,6 +186,7 @@ class Settings:
         self.root = Path(root)
         self.local_path = self.root / "data/config.ini"
         self.secret_path = self.root / "data/secrets.json"
+        self.sqlite_dir = self.root / "data/sqlite"
         self._lock = RLock()
         self.reload()
 

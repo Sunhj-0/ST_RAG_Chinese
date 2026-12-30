@@ -132,6 +132,10 @@ class SetupTest(unittest.TestCase):
         db = client.return_value
         db.list_databases.return_value = ["default"]
         launcher.prepare_database(self.cfg)
+        run.assert_not_called()
+        client.assert_not_called()
+        self.assertTrue((self.root / "data/sqlite").is_dir())
+        launcher.prepare_database(self.cfg, start_milvus=True)
         self.assertIn("--no-recreate", run.call_args.args[0])
         db.create_database.assert_called_once_with("strag", timeout=10)
         db.reset_mock()

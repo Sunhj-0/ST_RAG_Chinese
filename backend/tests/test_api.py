@@ -56,7 +56,7 @@ class ApiTest(unittest.TestCase):
 
     def test_config(self):
         config = self.client.get("/api/config").json()
-        self.assertEqual(set(config), {"retrieval", "device", "rerank_available", "models"})
+        self.assertEqual(set(config), {"retrieval", "device", "rerank_available", "models", "storage_types"})
         self.assertEqual(config["models"]["embedding_provider"], "local")
         options = dict(config["retrieval"], retrieval_k=8, dense_weight=0.4, nprobe=12)
         self.assertEqual(self.client.put("/api/config", json=options).status_code, 200)
@@ -89,7 +89,7 @@ class ApiTest(unittest.TestCase):
                 recall(query="唐三", collection="book").json(),
                 {"items": [{"text": "片段", "source": "book", "progress": None}]},
             )
-            load.assert_called_once_with("book", create=False)
+            load.assert_called_once_with("book", storage="milvus", create=False)
             search.assert_called_once_with("唐三", progress_min=0, progress_max=1)
             search.return_value[0].metadata["progress"] = 0.007
             self.assertEqual(recall(query="唐三", collection="book").json()["items"][0]["progress"], 0.007)
@@ -182,7 +182,7 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(batch[0].metadata["file_path"], str(original))
             self.assertEqual(len(list(temporary.glob("*/*"))), 4)
             ids.append([d.metadata["parent_id"] for d in batch])
-            self.store.client.get.return_value = [
+            self.store.parent_ids.return_value = [
                 {"id": vector_store.document_id(d), "parent_id": d.metadata["parent_id"]} for d in batch
             ]
 
@@ -238,14 +238,16 @@ class ApiTest(unittest.TestCase):
                 rows[key] = {"id": key, "parent_id": doc.metadata["parent_id"]}
 
         self.store.add_documents.side_effect = write
-        self.store.client.get.side_effect = lambda *args, **kwargs: list(rows.values())
+        self.store.parent_ids.side_effect = lambda *args, **kwargs: list(rows.values())
         data = {"collection": "book", "mode": "dense_bm25"}
         for update in (False, True):
             if update:
                 self.db.list_collections.return_value = ["book"]
                 data["confirm_update"] = "book"
             self.assertEqual(self.client.post("/api/index", json=data).status_code, 202)
-            self.load_store.assert_called_with("book", create=True, mode="dense_bm25", update=update)
+            self.load_store.assert_called_with(
+                "book", storage="milvus", create=True, mode="dense_bm25", update=update
+            )
             job = self.client.get("/api/index").json()
             self.assertEqual((job["state"], job["done"], len(rows)), ("success", 2, 2))
         with main.operation:
@@ -254,7 +256,7 @@ class ApiTest(unittest.TestCase):
                 self.client.post("/api/recall", json={"query": "测试", "collection": "book"}).status_code, 409
             )
         with patch.object(main, "logger"):
-            self.store.client.get.side_effect = lambda *args, **kwargs: []
+            self.store.parent_ids.side_effect = lambda *args, **kwargs: []
             self.client.post("/api/index", json=data)
             self.assertEqual(self.client.get("/api/index").json()["state"], "error")
         self.assertFalse(main.operation.locked())

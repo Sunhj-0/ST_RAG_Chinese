@@ -6,7 +6,7 @@
 
 | 请求 | 行为 |
 | --- | --- |
-| `GET /api/config` | 返回 `retrieval`、`device`、`rerank_available`、`models`。状态检查不发起计费请求 |
+| `GET /api/config` | 返回 `storage_types`、`retrieval`、`device`、`rerank_available`、`models`。状态检查不发起计费请求 |
 | `PUT /api/config?scope=all` | 提交上次读取的完整 `retrieval` 对象，可修改后再提交。返回更新后的配置 |
 | `PUT /api/models` | 写入模型来源、模型名和维度。只允许本机管理 |
 | `PUT /api/model-keys/{scope}` | 用 `text/plain` 提交密钥原文，保存或替换指定用途的密钥 |
@@ -51,6 +51,15 @@
 | `nprobe`、`ef` | IVF_FLAT 为 1–128，HNSW 为 1–32768 |
 | `sparse_drop_ratio` | 0 至小于 1，仅适用于模型稀疏向量 |
 | `rerank_enabled` | 布尔值。启用时检查重排配置 |
+
+## 存储选择和复制
+
+`GET /api/config` 中的 `storage_types` 为 `["sqlite","milvus"]`，表示后端支持的类型。`GET /api/storage` 实际检查 Milvus 数据库连接和列出集合的能力，返回 `{"milvus":true}` 或 `{"milvus":false}`。SQLite 的读写错误由具体操作报告。
+
+- 集合列表和删除使用查询参数 `?storage=sqlite` 或 `&storage=sqlite`。例如 `DELETE /api/collections/book?storage=sqlite&confirm=book`。
+- 整目录入库、召回和预览在 JSON 中传 `"storage":"sqlite"`。选定文件入库时放在表单的 `options` JSON 中。以上接口省略时均使用 Milvus，任何失败都不会自动换库重试。历史元数据补全只适用于 Milvus。
+- `POST /api/collections/copy` 要求 `X-ST-RAG: index` 和请求体 `{"storage":"milvus","collection":"book","target":"book_local","confirm":"book"}`。四个字段均必填。storage 表示源库，目标自动取另一库。confirm 须与源集合名相同，目标已存在返回 409。源数据保留。
+- 入库和复制共用 `GET /api/index` 与操作锁。202 表示受理，最终检查 `state`。任务中的 `storage` 和 `collection` 标识写入目标，复制期间 `total` 可能暂为 0。成功后需在目标库刷新列表。
 
 ## 集合与入库
 

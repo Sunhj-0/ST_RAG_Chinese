@@ -506,3 +506,63 @@ test('切换向量服务清空未提交的密钥，专用密钥可独立管理',
     await node('#ci-save-models').onclick();
     assert.equal(JSON.parse(writes[2].body).embedding_service, 'second');
 });
+
+test('Milvus 断连时停用召回，同名 SQLite 集合不自动接管，恢复后分别记住选择', async t => {
+    const menu = await menuFixture(t);
+    const { node } = menu;
+    let online = false;
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (address, options) => {
+        const url = new URL(address);
+        if (url.pathname === '/api/config') return Response.json({
+            ...modelConfig(), storage_types: ['milvus', 'sqlite'],
+        });
+        if (url.pathname === '/api/storage') return Response.json({ milvus: online });
+        if (url.pathname === '/api/collections') {
+            const storage = url.searchParams.get('storage');
+            assert.ok(storage === 'sqlite' || (storage === 'milvus' && online));
+            return Response.json({ database: storage, names: ['book', 'other'], indexes: {} });
+        }
+        if (url.pathname === '/api/recall') {
+            requests.push(JSON.parse(options.body));
+            return Response.json({ items: [] });
+        }
+        return Response.json({ state: 'idle' });
+    });
+    await menu.connect();
+    assert.equal(node('storage').value, 'sqlite');
+    assert.ok(node('#ci-milvus').disabled);
+    assert.equal(menu.settings.enabled, false);
+    const select = name => {
+        node('collection').value = name;
+        node('collection').onchange();
+    };
+    const switchTo = async value => {
+        node('storage').value = value;
+        await node('storage').onchange();
+    };
+    select('other');
+    node('query').value = '湖边';
+    await node('#ci-test').onclick();
+    assert.equal(requests[0].storage, 'sqlite');
+    await switchTo('milvus');
+    assert.equal(menu.settings.storage, 'sqlite');
+    online = true;
+    await node('#ci-collections').onclick();
+    assert.ok(!node('#ci-milvus').disabled);
+    await switchTo('milvus');
+    select('book');
+    await switchTo('sqlite');
+    assert.equal(menu.settings.collection, 'other');
+    await switchTo('milvus');
+    assert.equal(menu.settings.collection, 'book');
+    node('enabled').checked = true;
+    await node('enabled').onchange();
+    online = false;
+    await node('#ci-collections').onclick();
+    assert.equal(menu.settings.storage, 'sqlite');
+    assert.equal(menu.settings.collection, '');
+    assert.equal(menu.settings.enabled, false);
+    assert.ok(node('#ci-milvus').disabled);
+    assert.ok(node('#ci-copy-collection').hidden);
+});

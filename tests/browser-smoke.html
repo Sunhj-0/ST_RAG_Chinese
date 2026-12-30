@@ -61,6 +61,25 @@ async function run() {
     const payload = { chat: [{ role: 'user', content: '湖边' }] };
     await handlers.chat(payload);
     if (payload.chat[0].role !== 'system' || !payload.chat[0].content.includes('山顶')) throw Error('注入失败');
+    if (el.storage.value !== 'sqlite' || node('copy-collection').hidden) throw Error('存储选择或复制入口错误');
+    window.prompt = () => name;
+    await node('copy-collection').onclick();
+    await wait(() => node('progress').textContent.includes('复制并校验完成'), '复制到 Milvus');
+    el.storage.value = 'milvus';
+    await el.storage.onchange();
+    if (el.enabled.checked || el.collection.value) throw Error('错误继承同名集合');
+    el.collection.value = name;
+    el.collection.onchange();
+    await node('test').onclick();
+    if (!node('result').textContent.includes('山顶')) throw Error('Milvus 测试召回失败');
+    window.prompt = () => name + '_copy';
+    await node('copy-collection').onclick();
+    await wait(() => node('progress').textContent.includes('复制并校验完成'), '复制到 SQLite');
+    el.storage.value = 'sqlite';
+    await el.storage.onchange();
+    if (el.collection.value !== name || ![...el.collection.options].some(o => o.value === name + '_copy')) {
+        throw Error('SQLite 未恢复选择或复制失败');
+    }
     await node('remove-key').onclick();
     if (!node('remove-key').disabled) throw Error('清除失败');
 }

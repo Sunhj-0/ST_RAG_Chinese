@@ -1,7 +1,9 @@
 import hashlib
 import re
+from abc import ABC, abstractmethod
 from contextlib import closing
 from functools import cached_property, lru_cache
+from typing import Any
 
 import numpy as np
 from langchain_core.documents import Document
@@ -31,8 +33,17 @@ COLLECTION_PATTERN = r"^[a-zA-Z_][a-zA-Z_0-9]{0,254}$"
 
 def database_client():
     return MilvusClient(
-        uri=f"http://{Config.MILVUS_HOST}:{Config.MILVUS_PORT}", db_name=Config.MILVUS_DATABASE
+        uri=f"http://{Config.MILVUS_HOST}:{Config.MILVUS_PORT}", db_name=Config.MILVUS_DATABASE, timeout=5
     )
+
+
+def collection_exists(name, storage, client_factory=database_client):
+    if storage == "sqlite":
+        from rag.core.sqlite_store import collection_path
+
+        return collection_path(Config, name).exists()
+    with closing(client_factory()) as client:
+        return name in collection_names(client)
 
 
 def collection_names(client) -> list[str]:
@@ -101,8 +112,14 @@ def validate_embedding_mode(mode, *, create=False):
         raise ValueError("未配置向量 API 密钥，请检查后端配置和环境变量")
 
 
-def get_vector_store(collection, *, create=False, mode=None, update=False):
+def get_vector_store(collection, *, storage="milvus", create=False, mode=None, update=False):
     # 每次打开都复核集合身份和当前密钥，模型权重、HTTP 连接池仍独立缓存。
+    if storage == "sqlite":
+        from rag.core.sqlite_store import SQLiteStore
+
+        return SQLiteStore(Config, collection, mode=mode, create=create, update=update)
+    if storage != "milvus":
+        raise ValueError("未知存储方式")
     return VectorStore(collection_name=collection, mode=mode, create=create, update=update)
 
 
@@ -141,123 +158,93 @@ def _rank_parents(query, hits):
     return docs[:limit]
 
 
-class VectorStore:
-    def __init__(
-        self,
-        host=None,
-        port=None,
-        database=None,
-        collection_name=None,
-        mode=None,
-        path=None,
-        device=None,
-        index=None,
-        create=False,
-        update=False,
-    ):
+def create_milvus_collection(client, name, index, metadata, has_progress=True):
+    dim = metadata.embedding.dimensions
+    bm25 = metadata.retrieval.sparse_type == "bm25"
+    schema = client.create_schema(auto_id=False, enable_dynamic_field=False, description=metadata.serialize())
+    schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=100)
+    schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
+    for field, size in (("parent_id", 100), ("parent_content", 65535), ("source", 255), ("timestamp", 50)):
+        schema.add_field(field, DataType.VARCHAR, max_length=size)
+    if has_progress:
+        schema.add_field("progress", DataType.DOUBLE)
+    params = {"IVF_FLAT": {"nlist": 128}, "HNSW": {"M": 16, "efConstruction": 200}, "FLAT": {}}
+    indexes = client.prepare_index_params()
+    indexes.add_index(field_name="dense_vector", index_type=index, metric_type="IP", params=params[index])
+    schema.add_field("sparse_vector", DataType.SPARSE_FLOAT_VECTOR)
+    if bm25:
+        schema.add_field(
+            "text",
+            DataType.VARCHAR,
+            max_length=65535,
+            enable_analyzer=True,
+            analyzer_params={"type": "chinese"},
+        )
+        schema.add_function(
+            Function(
+                name="text_bm25",
+                function_type=FunctionType.BM25,
+                input_field_names=["text"],
+                output_field_names=["sparse_vector"],
+            )
+        )
+    else:
+        schema.add_field("text", DataType.VARCHAR, max_length=65535)
+    indexes.add_index(
+        field_name="sparse_vector",
+        index_type="SPARSE_INVERTED_INDEX",
+        metric_type="BM25" if bm25 else "IP",
+    )
+    client.create_collection(collection_name=name, schema=schema, index_params=indexes)
+
+
+class BaseStore(ABC):
+    client: Any
+
+    @abstractmethod
+    def write_rows(self, rows): ...
+
+    @abstractmethod
+    def search(self, query, vectors, k, lower, upper, /) -> list: ...
+
+    @abstractmethod
+    def flush(self): ...
+
+    @abstractmethod
+    def parent_ids(self, ids): ...
+
+    def __init__(self, collection_name, mode, index, create, path=None, device=None, *, config=None):
+        self.config = config or Config
         if not collection_name or not re.fullmatch(COLLECTION_PATTERN, collection_name):
             raise ValueError("请明确指定有效的集合名称")
         self.writable = create
-        self.mode = mode or Config.HYBRID_MODE
-        self.index = index or Config.DENSE_INDEX
+        self.mode = mode or self.config.HYBRID_MODE
+        self.index = index or self.config.DENSE_INDEX
         self.has_progress = True
         self.embedding = None
         self.collection_name = collection_name
         self.path, self.device = path, device
-        self.client = MilvusClient(
-            uri=f"http://{host or Config.MILVUS_HOST}:{port or Config.MILVUS_PORT}",
-            db_name=database or Config.MILVUS_DATABASE,
-        )
-        try:
-            self._open(create, update)
-        except Exception:
-            self.client.close()
-            raise
 
-    def _open(self, create, update):
-        name = self.collection_name
-        if not self.client.has_collection(name):
-            if not create or update:
-                raise ValueError("集合不存在，请刷新列表后重试")
-            api = Config.EMBEDDING_API
-            if api and api.provider == "api" and self.mode in ("dense_sparse", "sparse"):
-                self.mode = "dense_bm25"
-            validate_embedding_mode(self.mode, create=True)
-            self.bm25 = self.mode in ("dense_bm25", "bm25") or (self.mode == "dense" and bool(api))
-            self._create_collection(self.embedding_function.dim["dense"])
-        else:
-            if create and not update:
-                raise ValueError("集合已存在，请再次确认按主键更新")
-            schema = collection_schema(self.client, name)
-            fields = {f["name"]: f for f in schema["fields"]}
-            if not REQUIRED <= fields.keys():
-                raise ValueError("所选集合与本扩展的字段不兼容")
-            dense = self.client.describe_index(name, "dense_vector")
-            sparse = self.client.describe_index(name, "sparse_vector")
-            dim, self.bm25 = check_structure(schema, dense, sparse)
-            self.has_progress = "progress" in fields
-            self.index = dense["index_type"]
-            self.mode = adapt_mode(self.mode, self.bm25)
-            if create:
-                if not self.has_progress:
-                    raise ValueError("旧集合缺少进度字段，请使用新名称重新入库")
-                if int(fields["source"]["params"]["max_length"]) < len(name):
-                    raise ValueError("已有集合来源字段长度不足，请更换集合")
-            if create or self.mode != "bm25":
-                _, metadata = read_metadata(Config, schema, dim, self.bm25)
-                self.embedding = metadata.embedding
-                if int(self.embedding_function.dim["dense"]) != dim:
-                    raise ValueError("已有集合向量维度与原模型不匹配")
-        self.client.load_collection(name)
+    def close(self):
+        self.client.close()
+
+    def _new_metadata(self):
+        api = self.config.EMBEDDING_API
+        if api and api.provider == "api" and self.mode in ("dense_sparse", "sparse"):
+            self.mode = "dense_bm25"
+        validate_embedding_mode(self.mode, create=True)
+        self.bm25 = self.mode in ("dense_bm25", "bm25") or (self.mode == "dense" and bool(api))
+        dim = int(self.embedding_function.dim["dense"])
+        return build_metadata(self.config, dim, self.bm25, api=api, service_id=self.config.EMBEDDING_SERVICE)
+
+    def _use_metadata(self, metadata):
+        self.embedding = metadata.embedding
+        if int(self.embedding_function.dim["dense"]) != self.embedding.dimensions:
+            raise ValueError("已有集合向量维度与原模型不匹配")
 
     @cached_property
     def embedding_function(self):
         return get_embeddings(self.path, self.device, embedding=self.embedding)
-
-    def _create_collection(self, dim):
-        metadata = build_metadata(
-            Config, int(dim), self.bm25, api=Config.EMBEDDING_API, service_id=Config.EMBEDDING_SERVICE
-        )
-        schema = self.client.create_schema(
-            auto_id=False, enable_dynamic_field=False, description=metadata.serialize()
-        )
-        schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=100)
-        schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
-        for name, size in (("parent_id", 100), ("parent_content", 65535), ("source", 255), ("timestamp", 50)):
-            schema.add_field(name, DataType.VARCHAR, max_length=size)
-        schema.add_field("progress", DataType.DOUBLE)
-        params = {"IVF_FLAT": {"nlist": 128}, "HNSW": {"M": 16, "efConstruction": 200}, "FLAT": {}}
-        indexes = self.client.prepare_index_params()
-        indexes.add_index(
-            field_name="dense_vector", index_type=self.index, metric_type="IP", params=params[self.index]
-        )
-        schema.add_field("sparse_vector", DataType.SPARSE_FLOAT_VECTOR)
-        if self.bm25:
-            schema.add_field(
-                "text",
-                DataType.VARCHAR,
-                max_length=65535,
-                enable_analyzer=True,
-                analyzer_params={"type": "chinese"},
-            )
-            schema.add_function(
-                Function(
-                    name="text_bm25",
-                    function_type=FunctionType.BM25,
-                    input_field_names=["text"],
-                    output_field_names=["sparse_vector"],
-                )
-            )
-        else:
-            schema.add_field("text", DataType.VARCHAR, max_length=65535)
-        indexes.add_index(
-            field_name="sparse_vector",
-            index_type="SPARSE_INVERTED_INDEX",
-            metric_type="BM25" if self.bm25 else "IP",
-        )
-        self.client.create_collection(
-            collection_name=self.collection_name, schema=schema, index_params=indexes
-        )
 
     def add_documents(self, documents):
         if not self.writable:
@@ -284,21 +271,95 @@ class VectorStore:
             if not self.bm25:
                 for row, sparse in zip(rows, sparse_rows(vectors["sparse"]), strict=True):
                     row["sparse_vector"] = sparse
-            self.client.upsert(collection_name=self.collection_name, data=rows)
+            self.write_rows(rows)
         logger.info("已写入 %d 个文档块", len(documents))
 
     def hybrid_search_with_rerank(self, query, k=None, *, progress_min: float = 0, progress_max: float = 1):
-        k = Config.RETRIEVAL_K if k is None else k
+        k = self.config.RETRIEVAL_K if k is None else k
+        if (progress_min != 0 or progress_max != 1) and not self.has_progress:
+            raise ValueError("旧集合不支持进度筛选，请重新入库")
+        vectors = {} if self.mode == "bm25" else self.embedding_function.encode_queries([query])
+        hits = self.search(query, vectors, k, progress_min, progress_max)
+        docs = _rank_parents(query, hits)
+        for doc in docs:
+            doc.metadata["source"] = self.collection_name
+        return docs
+
+
+class VectorStore(BaseStore):
+    def __init__(
+        self,
+        host=None,
+        port=None,
+        database=None,
+        collection_name=None,
+        mode=None,
+        path=None,
+        device=None,
+        index=None,
+        create=False,
+        update=False,
+    ):
+        super().__init__(collection_name, mode, index, create, path, device)
+        self.client = MilvusClient(
+            uri=f"http://{host or Config.MILVUS_HOST}:{port or Config.MILVUS_PORT}",
+            db_name=database or Config.MILVUS_DATABASE,
+            timeout=5,
+        )
+        try:
+            self._open(create, update)
+        except Exception:
+            self.client.close()
+            raise
+
+    def _open(self, create, update):
+        name = self.collection_name
+        if not self.client.has_collection(name):
+            if not create or update:
+                raise ValueError("集合不存在，请刷新列表后重试")
+            create_milvus_collection(self.client, name, self.index, self._new_metadata())
+        else:
+            if create and not update:
+                raise ValueError("集合已存在，请再次确认按主键更新")
+            schema = collection_schema(self.client, name)
+            fields = {f["name"]: f for f in schema["fields"]}
+            if not REQUIRED <= fields.keys():
+                raise ValueError("所选集合与本扩展的字段不兼容")
+            dense = self.client.describe_index(name, "dense_vector")
+            sparse = self.client.describe_index(name, "sparse_vector")
+            dim, self.bm25 = check_structure(schema, dense, sparse)
+            self.has_progress = "progress" in fields
+            self.index = dense["index_type"]
+            self.mode = adapt_mode(self.mode, self.bm25)
+            if create:
+                if not self.has_progress:
+                    raise ValueError("旧集合缺少进度字段，请使用新名称重新入库")
+                if int(fields["source"]["params"]["max_length"]) < len(name):
+                    raise ValueError("已有集合来源字段长度不足，请更换集合")
+            if create or self.mode != "bm25":
+                _, metadata = read_metadata(Config, schema, dim, self.bm25)
+                self._use_metadata(metadata)
+        self.client.load_collection(name)
+
+    def write_rows(self, rows):
+        self.client.upsert(collection_name=self.collection_name, data=rows)
+
+    def flush(self):
+        self.client.flush(self.collection_name)
+
+    def parent_ids(self, ids):
+        return self.client.get(
+            self.collection_name, ids=ids, output_fields=["id", "parent_id"], consistency_level="Strong"
+        )
+
+    def search(self, query, vectors, k, progress_min, progress_max):
         filters = []
         if progress_min != 0 or progress_max != 1:
-            if not self.has_progress:
-                raise ValueError("旧集合不支持进度筛选，请重新入库")
             filters.extend([f"progress >= {progress_min}", f"progress <= {progress_max}"])
         expr = " and ".join(filters)
         fields = ["parent_id", "parent_content", "timestamp"]
         if self.has_progress:
             fields.append("progress")
-        vectors = {} if self.mode == "bm25" else self.embedding_function.encode_queries([query])
         routes = []
         if self.mode in ("dense", "dense_sparse", "dense_bm25"):
             limit = k if self.mode == "dense" else Config.DENSE_K or k
@@ -346,7 +407,4 @@ class VectorStore:
                 limit=k,
                 output_fields=fields,
             )
-        docs = _rank_parents(query, results[0])
-        for doc in docs:
-            doc.metadata["source"] = self.collection_name
-        return docs
+        return results[0]

@@ -2,6 +2,7 @@
 
 import os
 import re
+import socket
 from contextlib import ExitStack, closing, contextmanager
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from pathlib import Path
@@ -34,11 +35,14 @@ from model_settings import (
     model_status,
     require_local,
 )
+from rag.core import sqlite_store
 from rag.core.collection_metadata import collection_info, complete_metadata
 from rag.core.ingestion import ingest
+from rag.core.migration import migrate
 from rag.core.model_api import ModelAPIError
 from rag.core.vector_store import (
     COLLECTION_PATTERN,
+    collection_exists,
     collection_names,
     collection_schema,
     database_client,
@@ -134,11 +138,13 @@ class Retrieval(BaseModel):
     chunk_overlap: int = Field(ge=0, le=15999)
 
 
+Storage = Literal["milvus", "sqlite"]
 CollectionName = Annotated[str, Field(pattern=COLLECTION_PATTERN)]
 
 
 class IndexRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    storage: Storage = "milvus"
     collection: CollectionName
     mode: Literal["dense_sparse", "dense_bm25"] = Field(default_factory=lambda: default_index_mode(Config))
     confirm_update: CollectionName | None = None
@@ -159,6 +165,7 @@ def documents():
 
 class ProgressRange(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    storage: Storage = "milvus"
     collection: CollectionName
     progress_min: float = Field(default=0, ge=0, le=1)
     progress_max: float = Field(default=1, ge=0, le=1)
@@ -191,6 +198,7 @@ def rerank_available():
 @app.get("/api/config")
 def settings():
     return {
+        "storage_types": ["sqlite", "milvus"],
         "retrieval": {key: getattr(Config, key.upper()) for key in Retrieval.model_fields},
         "device": Config.DEVICE,
         "rerank_available": rerank_available(),
@@ -270,9 +278,24 @@ def configure(data: Retrieval, scope: Literal["all", "index", "search"] = "all")
         return settings()
 
 
-@app.get("/api/collections")
-def collections():
+@app.get("/api/storage")
+def storage_status():
     try:
+        with socket.create_connection((Config.MILVUS_HOST, Config.MILVUS_PORT), timeout=1):
+            pass
+        with closing(database_client()) as client:
+            _ = client.list_collections(timeout=2)
+        available = True
+    except (MilvusException, OSError, RuntimeError, ValueError):
+        available = False
+    return {"milvus": available}
+
+
+@app.get("/api/collections")
+def collections(storage: Storage = "milvus"):
+    try:
+        if storage == "sqlite":
+            return sqlite_store.catalog(Config)
         with closing(database_client()) as client:
             names = sorted(collection_names(client))
             indexes = {}
@@ -305,7 +328,7 @@ def collections():
             }
     except Exception as exc:
         logger.exception("读取集合失败")
-        raise HTTPException(503, "无法读取 Milvus 集合") from exc
+        raise HTTPException(503, f"无法读取 {storage} 集合") from exc
 
 
 class MetadataConfirmation(BaseModel):
@@ -314,7 +337,9 @@ class MetadataConfirmation(BaseModel):
 
 
 @app.put("/api/collections/{name}/metadata")
-def confirm_metadata(request: Request, name: CollectionName, data: MetadataConfirmation):
+def confirm_metadata(
+    request: Request, name: CollectionName, data: MetadataConfirmation, storage: Literal["milvus"] = "milvus"
+):
     require_local(request)
     with exclusive():
         if data.confirm != name:
@@ -333,17 +358,20 @@ def confirm_metadata(request: Request, name: CollectionName, data: MetadataConfi
 
 
 @app.delete("/api/collections/{name}")
-def delete_collection(name: CollectionName, confirm: CollectionName):
+def delete_collection(name: CollectionName, confirm: CollectionName, storage: Storage = "milvus"):
     with exclusive():
         if confirm != name:
             raise HTTPException(422, "请确认要删除的集合名称")
         try:
-            drop_collection(name)
+            if storage == "sqlite":
+                sqlite_store.drop(Config, name)
+            else:
+                drop_collection(name)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
         except Exception as exc:
             logger.exception("删除集合失败")
-            raise HTTPException(503, "删除集合失败，请检查 Milvus 日志") from exc
+            raise HTTPException(503, "删除集合失败，请检查后端日志") from exc
         return {"deleted": name}
 
 
@@ -353,21 +381,23 @@ def progress_preview(data: ProgressRange):
     if job["state"] == "running":
         raise HTTPException(409, "入库期间暂停预览")
     try:
+        if data.storage == "sqlite":
+            return sqlite_store.preview(Config, data.collection, data.progress_min, data.progress_max)
         with closing(database_client()) as client:
             return preview_children(client, data.collection, data.progress_min, data.progress_max)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.exception("进度预览失败")
-        raise HTTPException(503, "进度预览失败，请检查 Milvus 日志") from exc
+        raise HTTPException(503, "进度预览失败，请检查后端日志") from exc
 
 
 @app.post("/api/recall")
 def recall(data: Query):
     with exclusive():
         try:
-            store = get_vector_store(data.collection, create=False)
-            with closing(store.client):
+            store = get_vector_store(data.collection, storage=data.storage, create=False)
+            with closing(store):
                 docs = store.hybrid_search_with_rerank(
                     data.query, progress_min=data.progress_min, progress_max=data.progress_max
                 )
@@ -377,7 +407,7 @@ def recall(data: Query):
             raise HTTPException(422, str(exc)) from exc
         except Exception as exc:
             logger.exception("召回失败")
-            raise HTTPException(503, "召回失败，请检查模型和 Milvus 日志") from exc
+            raise HTTPException(503, "召回失败，请检查模型和后端日志") from exc
         return {
             "items": [
                 {
@@ -390,12 +420,61 @@ def recall(data: Query):
         }
 
 
+class CopyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    storage: Storage
+    collection: CollectionName
+    target: CollectionName
+    confirm: CollectionName
+
+
+def run_copy(data):
+    try:
+        migrate(Config, data.storage, data.collection, data.target, job.update)
+        job.update(state="success", message="复制并校验完成，原集合已保留")
+    except Exception as exc:  # noqa: BLE001 - 后台任务必须报告终态并释放锁。
+        logger.exception("复制集合失败")
+        job.update(
+            state="error", message=str(exc) if isinstance(exc, ValueError) else "复制失败，请检查后端日志"
+        )
+    finally:
+        operation.release()
+
+
+@app.post("/api/collections/copy", status_code=202)
+def copy_collection(
+    tasks: BackgroundTasks, data: CopyRequest, x_st_rag: Annotated[Literal["index"], Header()]
+):
+    if data.confirm != data.collection:
+        raise HTTPException(422, "请确认要复制的集合名称")
+    if not operation.acquire(blocking=False):
+        raise HTTPException(409, "已有任务正在执行")
+    try:
+        target = "milvus" if data.storage == "sqlite" else "sqlite"
+        if not collection_exists(data.collection, data.storage, database_client):
+            raise HTTPException(404, "源集合不存在")
+        if collection_exists(data.target, target, database_client):
+            raise HTTPException(409, "目标已存在，请更换名称")
+        job.update(
+            state="running", done=0, total=0, storage=target, collection=data.target, message="正在复制集合"
+        )
+        tasks.add_task(run_copy, data)
+        return progress()
+    except HTTPException:
+        operation.release()
+        raise
+    except Exception as exc:
+        operation.release()
+        raise HTTPException(503, "无法检查源集合或目标数据库") from exc
+
+
 def run_job(request, directory, source_paths, resources):
     try:
         with resources:
             ingest(
                 request.collection,
                 directory,
+                storage=request.storage,
                 mode=request.mode,
                 update=request.confirm_update is not None,
                 source_paths=source_paths,
@@ -442,8 +521,7 @@ def schedule(tasks, request, files=(), attachments=()):
                 validate_embedding_mode(request.mode, create=True)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
-        with closing(database_client()) as client:
-            exists = request.collection in collection_names(client)
+        exists = collection_exists(request.collection, request.storage, database_client)
         if exists and request.confirm_update != request.collection:
             raise HTTPException(409, "集合已存在，请再次确认按主键更新")
         if not exists and request.confirm_update is not None:
@@ -456,7 +534,12 @@ def schedule(tasks, request, files=(), attachments=()):
                 directory = resources.enter_context(TemporaryDirectory(dir=root))
                 sources = stage_files(Config, Path(directory), request.documents, files, attachments)
             job.update(
-                state="running", done=0, total=0, collection=request.collection, message="正在读取文档"
+                state="running",
+                done=0,
+                total=0,
+                storage=request.storage,
+                collection=request.collection,
+                message="正在读取文档",
             )
             # 响应结束后上传流可能已关闭，后台任务只接收副本并负责清理。
             tasks.add_task(run_job, request, directory, sources, resources.pop_all())
